@@ -79,7 +79,6 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/../k618-cache/ccache
       CCACHE_MAXSIZE: 48G
       CCACHE_COMPRESS: 'true'
-      LIBCLANG_PATH: /usr/lib/llvm-22/lib
       JOBS: '6'
       LC_ALL: C.UTF-8
       DAILY_MODE: ${{ inputs.daily_mode }}
@@ -152,8 +151,10 @@ jobs:
           fi
 
           echo "=== 工具链 ==="
-          /usr/lib/llvm-22/bin/clang --version | head -n 1
-          /usr/lib/llvm-22/bin/ld.lld --version
+          CLANG=${LLVM_BIN:-/usr/lib/llvm-22/bin}/clang
+          LLD=${LLVM_BIN:-/usr/lib/llvm-22/bin}/ld.lld
+          "$CLANG" --version | head -n 1
+          "$LLD" --version
           pahole --version
           rustc --version
           bindgen --version
@@ -219,7 +220,7 @@ jobs:
           [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c 2>/dev/null || true
           bash scripts/fetch.sh
 
-          PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
+          PATH="${LLVM_BIN:-/usr/lib/llvm-22/bin}:$PATH" LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib/llvm-22/lib}" \
             make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$JOBS" rustavailable
 
       # KazeSU：源码是 KazeSU/KazeSU（src/KazeSU；pins=follow 跟 main 最新，见 opt/pins.conf）；
