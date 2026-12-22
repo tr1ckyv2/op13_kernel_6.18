@@ -18,10 +18,15 @@ jobs:
     timeout-minutes: 60
     env:
       JOBS: '6'
+      K618_CACHE: ${{ github.workspace }}/../k618-cache
+      CCACHE_DIR: ${{ github.workspace }}/../k618-cache/ccache
     steps:
       - uses: actions/checkout@v4
         with:
           clean: false
+
+      - name: Runner dependencies (LLVM 22 / pahole / bindgen / Rust)
+        run: bash opt/setup_runner.sh
 
       - name: Checkout Kasumi Next
         uses: actions/checkout@v5
