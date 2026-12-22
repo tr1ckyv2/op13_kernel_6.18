@@ -349,6 +349,8 @@ done <<'OP13FIX'
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_cb)
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
 vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c|op13: rate-limited
+vendor/qcom/opensource/wlan/qcacld-3.0/qdf/linux/src/qdf_nbuf_frag.c|page_frag_cache_drain(pf_cache)
+vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c|6.13 (vendor_fix618.py)
 vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|op13 fork: 6.18 Rust ashmem private_data
 vendor/oplus/kernel/mm/mm_osvelte/proc-memstat.c|op13 fork: 6.18 Rust ashmem private_data
 vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c|chaos-gate: cpufreq_bouncing header
