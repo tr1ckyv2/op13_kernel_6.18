@@ -1,0 +1,304 @@
+name: Build YukiZygisk dev package with custom LKM
+
+# YukiZygisk'un resmî paketi Viola imzası doğruladığı için özel LKM doğrudan
+# resmî ZIP'e konulamaz. Bu iş akışı:
+#   1) kendi geliştirme imza anahtarıyla Viola bağlamını ve Viola'yı üretir,
+#   2) özel LKM'yi self-hosted runner'da bu çekirdeğe karşı derler,
+#   3) kullanıcı alanını (zygiskd, yzctl, payload, WebUI) derleyip paketi
+#      geliştirme profiliyle imzalar.
+# Çıktı: YukiZygisk-v0.7.0-10238-dev-android17-6.18-kg6-arm64-v8a.zip
+# Not: Bu geliştirme imzalı bir pakettir; resmî upstream paketi değildir.
+on:
+  workflow_dispatch: {}
+
+concurrency:
+  group: yukizygisk-dev-package
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  VIOLA_NDK_VERSION: "30.0.16248370"
+  YUKI_REF: "7d1f6beca109895f43a59ab19c759b46f09268a1"
+
+jobs:
+  prepare-dev:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout kernel helper scripts
+        uses: actions/checkout@v4
+        with:
+          path: kernel
+
+      - name: Checkout YukiZygisk
+        uses: actions/checkout@v4
+        with:
+          repository: Rouyashiki/YukiZygisk
+          ref: ${{ env.YUKI_REF }}
+          path: src/yukizygisk
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Viola certificate dependency
+        run: python3 -m pip install -r src/yukizygisk/tools/requirements-viola.txt
+
+      - name: Select Android NDK ${{ env.VIOLA_NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if ! command -v sdkmanager >/dev/null 2>&1; then
+            export PATH="$sdk/cmdline-tools/latest/bin:$sdk/tools/bin:$PATH"
+          fi
+          ndk="$sdk/ndk/$VIOLA_NDK_VERSION"
+          if [ ! -f "$ndk/source.properties" ]; then
+            yes | sdkmanager --sdk_root="$sdk" --licenses >/dev/null 2>&1 || true
+            sdkmanager --sdk_root="$sdk" --install "ndk;$VIOLA_NDK_VERSION"
+          fi
+          test -f "$ndk/source.properties"
+          grep -q "Pkg.Revision *= *$VIOLA_NDK_VERSION" "$ndk/source.properties"
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_SDK_ROOT=$sdk"
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_NDK=$ndk"
+          } >> "$GITHUB_ENV"
+
+      - name: Patch KMI detection for aosp17
+        run: python3 kernel/opt/patch_yukizygisk_common.py src/yukizygisk/module/common.sh
+
+      - name: Create development signing key
+        run: |
+          set -euo pipefail
+          gh="$RUNNER_TEMP/yz-gnupg"
+          mkdir -p "$gh"
+          chmod 700 "$gh"
+          export GNUPGHOME="$gh"
+          gpg --batch --pinentry-mode loopback --passphrase '' \
+            --quick-generate-key 'YukiZygisk OnePlus 13 Dev' nistp521 cert never
+          pf=$(gpg --batch --with-colons --list-keys | awk -F: '/^fpr:/{print $10; exit}')
+          gpg --batch --pinentry-mode loopback --passphrase '' \
+            --quick-add-key "$pf" nistp521 sign never
+          sf=$(gpg --batch --with-colons --list-keys | awk -F: '/^fpr:/{n++; if(n==2){print $10; exit}}')
+          test -n "$pf" -a -n "$sf"
+          mkdir -p src/yukizygisk/build/dev-key
+          gpg --batch --export "$sf" > src/yukizygisk/build/dev-key/yukizygisk-dev-pub.asc
+          gpg --batch --pinentry-mode loopback --passphrase '' \
+            --export-secret-keys "$pf" > src/yukizygisk/build/dev-key/yukizygisk-dev-secret.asc
+          printf '%s\n' "$sf" > src/yukizygisk/build/dev-key/signer-fpr
+          {
+            echo "GNUPGHOME=$gh"
+            echo "VIOLA_KEY=$sf"
+            echo "VIOLA_PUBLIC_KEY=$GITHUB_WORKSPACE/src/yukizygisk/build/dev-key/yukizygisk-dev-pub.asc"
+          } >> "$GITHUB_ENV"
+          echo "dev signing subkey: $sf"
+
+      - name: Build Viola (dev profile) and public context
+        working-directory: src/yukizygisk
+        run: |
+          set -euo pipefail
+          ./build.sh viola --viola-profile dev --viola-key "$VIOLA_KEY" \
+            --viola-public-key "$VIOLA_PUBLIC_KEY" --ndk "$ANDROID_NDK_HOME"
+
+      - name: Upload Viola dev context
+        uses: actions/upload-artifact@v4
+        with:
+          name: yukizygisk-viola-dev-context
+          if-no-files-found: error
+          path: |
+            src/yukizygisk/build/viola/context.json
+            src/yukizygisk/build/viola/publisher.pgp
+            src/yukizygisk/build/viola/viola_build.h
+            src/yukizygisk/build/viola/viola_loader.h
+            src/yukizygisk/build/viola/loader.json
+
+      - name: Upload Viola dev binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: yukizygisk-viola-dev-bin
+          if-no-files-found: error
+          path: src/yukizygisk/build/out/viola
+
+      - name: Upload dev signing key material
+        uses: actions/upload-artifact@v4
+        with:
+          name: yukizygisk-dev-key
+          if-no-files-found: error
+          path: |
+            src/yukizygisk/build/dev-key/yukizygisk-dev-pub.asc
+            src/yukizygisk/build/dev-key/yukizygisk-dev-secret.asc
+            src/yukizygisk/build/dev-key/signer-fpr
+
+  build-lkm-dev:
+    runs-on: [self-hosted, Linux, X64]
+    needs: [prepare-dev]
+    timeout-minutes: 60
+    env:
+      JOBS: '6'
+      K618_CACHE: ${{ github.workspace }}/../k618-cache
+      CCACHE_DIR: ${{ github.workspace }}/../k618-cache/ccache
+    steps:
+      - name: Checkout kernel tree state
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Runner dependencies (LLVM 22 / pahole / bindgen / Rust)
+        run: bash opt/setup_runner.sh
+
+      - name: Checkout YukiZygisk source
+        uses: actions/checkout@v4
+        with:
+          repository: Rouyashiki/YukiZygisk
+          ref: ${{ env.YUKI_REF }}
+          path: src/yukizygisk
+          fetch-depth: 0
+
+      - name: Download Viola dev context
+        uses: actions/download-artifact@v4
+        with:
+          name: yukizygisk-viola-dev-context
+          path: src/yukizygisk/build/viola
+
+      - name: Build YukiZygisk LKM with dev context
+        run: bash opt/build_yukizygisk_lkm.sh src/yukizygisk
+
+      - name: Upload dev LKM
+        uses: actions/upload-artifact@v4
+        with:
+          name: yukizygisk-lkm-dev
+          if-no-files-found: error
+          path: out/yukizygisk-lkm/android17-6.18-kg6_yukizygisk.ko
+
+  package-dev:
+    runs-on: ubuntu-latest
+    needs: [prepare-dev, build-lkm-dev]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout kernel helper scripts
+        uses: actions/checkout@v4
+        with:
+          path: kernel
+
+      - name: Checkout YukiZygisk
+        uses: actions/checkout@v4
+        with:
+          repository: Rouyashiki/YukiZygisk
+          ref: ${{ env.YUKI_REF }}
+          path: src/yukizygisk
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.28.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: src/yukizygisk/webui/pnpm-lock.yaml
+
+      - name: Install Viola certificate dependency
+        run: python3 -m pip install -r src/yukizygisk/tools/requirements-viola.txt
+
+      - name: Select Android NDK ${{ env.VIOLA_NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if ! command -v sdkmanager >/dev/null 2>&1; then
+            export PATH="$sdk/cmdline-tools/latest/bin:$sdk/tools/bin:$PATH"
+          fi
+          ndk="$sdk/ndk/$VIOLA_NDK_VERSION"
+          if [ ! -f "$ndk/source.properties" ]; then
+            yes | sdkmanager --sdk_root="$sdk" --licenses >/dev/null 2>&1 || true
+            sdkmanager --sdk_root="$sdk" --install "ndk;$VIOLA_NDK_VERSION"
+          fi
+          test -f "$ndk/source.properties"
+          grep -q "Pkg.Revision *= *$VIOLA_NDK_VERSION" "$ndk/source.properties"
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_SDK_ROOT=$sdk"
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_NDK=$ndk"
+          } >> "$GITHUB_ENV"
+
+      - name: Download Viola dev context
+        uses: actions/download-artifact@v4
+        with:
+          name: yukizygisk-viola-dev-context
+          path: src/yukizygisk/build/viola
+
+      - name: Download Viola dev binary
+        uses: actions/download-artifact@v4
+        with:
+          name: yukizygisk-viola-dev-bin
+          path: src/yukizygisk/build/out
+
+      - name: Download dev signing key material
+        uses: actions/download-artifact@v4
+        with:
+          name: yukizygisk-dev-key
+          path: src/yukizygisk/build/dev-key
+
+      - name: Download custom YukiZygisk LKM
+        uses: actions/download-artifact@v4
+        with:
+          name: yukizygisk-lkm-dev
+          path: lkm-artifact
+
+      - name: Patch KMI detection for aosp17
+        run: python3 kernel/opt/patch_yukizygisk_common.py src/yukizygisk/module/common.sh
+
+      - name: Restore development signing key and stage custom LKM
+        run: |
+          set -euo pipefail
+          gh="$RUNNER_TEMP/yz-gnupg"
+          mkdir -p "$gh"
+          chmod 700 "$gh"
+          export GNUPGHOME="$gh"
+          gpg --batch --import src/yukizygisk/build/dev-key/yukizygisk-dev-secret.asc
+          sf=$(cat src/yukizygisk/build/dev-key/signer-fpr)
+          gpg --batch --with-colons --list-secret-keys |
+            awk -F: '/^fpr:/{print $10}' | grep -qx "$sf"
+          echo "GNUPGHOME=$gh" >> "$GITHUB_ENV"
+          echo "VIOLA_KEY=$sf" >> "$GITHUB_ENV"
+          echo "VIOLA_PUBLIC_KEY=$GITHUB_WORKSPACE/src/yukizygisk/build/dev-key/yukizygisk-dev-pub.asc" >> "$GITHUB_ENV"
+          ko=$(find lkm-artifact -name '*_yukizygisk.ko' -type f | head -1)
+          test -n "$ko"
+          mkdir -p src/yukizygisk/build/out/lkm
+          cp "$ko" src/yukizygisk/build/out/lkm/android17-6.18-kg6_yukizygisk.ko
+          chmod 0755 src/yukizygisk/build/out/viola
+          python3 - <<'PY'
+          import json
+          c = json.load(open('src/yukizygisk/build/viola/context.json'))
+          print('dev context release_id:', c['release_id'], 'trust_id:', c['trust_id'], 'profile:', c['profile_name'])
+          PY
+
+      - name: Build userspace, sign manifest and package
+        working-directory: src/yukizygisk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ./build.sh package -k android17-6.18-kg6 --skip-kernel --skip-viola \
+            --viola-profile dev --viola-key "$VIOLA_KEY" \
+            --viola-public-key "$VIOLA_PUBLIC_KEY" --ndk "$ANDROID_NDK_HOME"
+
+      - name: Upload dev package
+        uses: actions/upload-artifact@v4
+        with:
+          name: yukizygisk-dev-package
+          if-no-files-found: error
+          path: src/yukizygisk/build/out/YukiZygisk-*-dev-*.zip
