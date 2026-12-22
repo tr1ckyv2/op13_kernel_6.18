@@ -16,7 +16,7 @@ if "aosp[0-9]" not in text:
     inject = (
         '\tif [ -z "$yz_android" ]; then\n'
         '\t\tyz_android="$(printf \'%s\\n\' "$yz_release" |\n'
-        '\t\t\tsed -n \'s/.*\\(aosp[0-9][0-9]*\\).*/android\\1/p\')"\n'
+        '\t\t\tsed -n \'s/.*aosp\\([0-9][0-9]*\\).*/android\\1/p\')"\n'
         '\tfi\n'
     )
     if text.count(marker) != 1:
