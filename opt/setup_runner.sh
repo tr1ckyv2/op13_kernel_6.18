@@ -18,22 +18,30 @@ fi
 
 APT_PKGS="build-essential pkg-config bc bison flex libssl-dev libelf-dev libdw-dev zlib1g-dev cmake cpio lz4 zstd zip unzip openssl ccache kmod python3 clang-22 lld-22 llvm-22"
 
-need_apt=0
-[ -x /usr/lib/llvm-22/bin/clang ] || need_apt=1
+MISSING=()
+add_missing() { MISSING+=("$1"); }
+[ -x /usr/lib/llvm-22/bin/clang ] || add_missing "/usr/lib/llvm-22/bin/clang"
 for t in ccache bc bison flex cpio lz4 zstd zip unzip openssl cmake make gcc cc pkg-config python3; do
-    command -v "$t" >/dev/null 2>&1 || need_apt=1
+    command -v "$t" >/dev/null 2>&1 || add_missing "cmd:$t"
 done
 for h in /usr/include/openssl/ssl.h /usr/include/libelf.h /usr/include/elfutils/libdw.h /usr/include/zlib.h; do
-    [ -f "$h" ] || need_apt=1
+    [ -f "$h" ] || add_missing "header:$h"
 done
+need_apt=0
+[ "${#MISSING[@]}" -gt 0 ] && need_apt=1
 
 if [ "$need_apt" = 1 ]; then
+    echo "setup_runner: host=$(uname -a)"
+    echo "setup_runner: user=$(id -un) uid=$(id -u) sudo-n=$(sudo -n true 2>&1 && echo yes || echo no)"
+    echo "setup_runner: missing (${#MISSING[@]}): ${MISSING[*]}"
+    if command -v clang >/dev/null 2>&1; then clang --version | head -n 1; fi
+    if command -v gcc >/dev/null 2>&1; then gcc --version | head -n 1; fi
     if [ "$(id -u)" = 0 ]; then
         SUDO=""
     elif sudo -n true 2>/dev/null; then
         SUDO="sudo -n"
     else
-        echo "::error::runner 缺少编译依赖且无法免密 sudo；请手动安装：$APT_PKGS（LLVM 22 源见 https://apt.llvm.org）"
+        echo "::error::runner 缺少编译依赖且无法免密 sudo；eksik: ${MISSING[*]}；请手动安装：$APT_PKGS（LLVM 22 源见 https://apt.llvm.org）"
         exit 1
     fi
     if ! grep -rqs 'llvm-toolchain-.*-22' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
