@@ -42,7 +42,7 @@ fi
 MOD=$BUILD_DIR/kernel
 LOG=$OUT_DIR/build.log
 
-# Android 17 / 6.18'de bilinmeyen generation (bizim 6.18.68-oneplus13-4k-porno17)
+# Android 17 / 6.18'de bilinmeyen generation (bizim 6.18.68-oneplus13-4k-aosp17)
 # YukiZygisk tarafından kg6 (VIOLA_KMI_ID=9) olarak seçilir.
 # Linux 6.18'de dış modül için M= ve MO= birlikte verilir.
 if ! "${KMAKE[@]}" M="$MOD" MO="$MOD" CC=clang \

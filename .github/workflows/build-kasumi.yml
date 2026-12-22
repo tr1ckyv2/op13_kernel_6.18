@@ -1,6 +1,6 @@
 name: Build Kasumi Next LKM for this kernel
 
-# Kasumi Next'i bu fork'un çekirdek ağacına (6.18.68-oneplus13-4k-porno17,
+# Kasumi Next'i bu fork'un çekirdek ağacına (6.18.68-oneplus13-4k-aosp17,
 # CONFIG_MODVERSIONS=n) karşı derler; DDK'nın genel GKI modülü yerine
 # cihazdaki kernel ile aynı vermagic/sembolleri kullanır.
 # Önkoşul: self-hosted runner çalışma alanında son bir mode=full derlemesinden

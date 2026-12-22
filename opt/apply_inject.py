@@ -586,7 +586,7 @@ def patch_config_gki():
     rel = "tools/config_gki.sh"
     s = read(rel)
     old_kn = "KNAME=-palaziks.ShiftPorts"
-    new_kn = 'KNAME="-${KERNEL_SUFFIX:-oneplus13-4k-porno17}"'
+    new_kn = 'KNAME="-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"'
     if old_kn in s:
         s = s.replace(old_kn, new_kn, 1)
         print("[opt] config_gki.sh: KNAME 动态化（kernel_suffix）")
@@ -657,7 +657,7 @@ def patch_build_gki():
             raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言续行")
         lines[i:i + 2] = [
             '_OP13_KREL=$(cat "$O/include/config/kernel.release")',
-            '_OP13_WANT_SFX="${KERNEL_SUFFIX:-oneplus13-4k-porno17}"',
+            '_OP13_WANT_SFX="${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"',
             'case "$_OP13_KREL" in',
             '\t6.18.*-"$_OP13_WANT_SFX") ;;',
             '\t*) echo "build_gki: kernel release is $_OP13_KREL (want 6.18.*-$_OP13_WANT_SFX)"; exit 1 ;;',
