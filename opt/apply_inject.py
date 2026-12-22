@@ -11,7 +11,7 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
   接 drivers/fgetpriority（gki_only 首次自动浅克隆）；opt/gki.conf 打开开关，opt/pins.conf 跟 master
 - 内核名后缀 kernel_suffix 与构建标识：scripts/env.sh、tools/config_gki.sh、scripts/build_gki.sh
 - 模块裁剪 opt/mods-drop.txt：scripts/build_vendor.sh 不编，scripts/build_bootimg.sh 不进镜像
-- 构建提速：vendor-prep-cache、pass 1 跳过必败的 peach、strip+sign 并行、不再链接用不上的 boot.img
+- 构建提速：vendor-prep-cache、strip+sign 并行、不再链接用不上的 boot.img
 - 修复落地检查：上游 oplus_fix.py 对 op13 树的修复必须真的落地（它找不到原文时静默跳过）
 - fork 自己的 vendor 源码修复 opt/vendor_fix.py（只放上游 scripts/vendor_fix.py 没有的）：scripts/build_vendor.sh
   在 op13 树上、上游的修复之后、存缓存之前调用（显示驱动由 build_display.sh 从这棵树拷，一并生效）
@@ -374,14 +374,7 @@ vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_grou
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
-if ! grep -qx "qca_cld3_peach_v2" "$ROOT/opt/mods-drop.txt" 2>/dev/null; then
-	: > "$HAVE/qca_cld3_peach_v2.ko"
-	OP13_PEACH_SKIP=1
-fi
-__BUILD__
-if [ -n "${OP13_PEACH_SKIP:-}" ]; then
-	rm -f "$HAVE/qca_cld3_peach_v2.ko"
-fi'''
+__BUILD__'''
 
 VENDOR_CACHE_P2 = r'''VK2=$(vp_key 2>/dev/null || true)
 if [ -n "$VK2" ] && vp_restore "$P2" "op15-$VK2"; then
@@ -744,7 +737,7 @@ def patch_build_vendor():
         if not m2:
             raise SystemExit("[opt] build_vendor.sh: 未找到 P2 prepare 锚点")
         s = s[:m2.start()] + m2.group(0).split('prepare')[0] + VENDOR_CACHE_P2 + s[m2.end():]
-        print("[opt] build_vendor.sh: 注入 vendor-prep-cache（op13/op15 预处理缓存 + pass1 peach 跳过）")
+        print("[opt] build_vendor.sh: 注入 vendor-prep-cache（op13/op15 预处理缓存）")
     write(rel, s)
 
 

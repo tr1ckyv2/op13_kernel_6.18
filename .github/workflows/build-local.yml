@@ -488,6 +488,18 @@ jobs:
           cp -f out/boot/*.txt out/boot/*.log out/boot/*.info out/boot/*.sha256 dist/logs/ 2>/dev/null || true
           cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
           cp out/*.log out/*.txt src/pins.lock dist/logs/ 2>/dev/null || true
+          # vendor 未构建模块的摘要与失败日志末尾（排查 not built 用）
+          if [ -f out/vendor-log/summary.txt ]; then
+            cp -f out/vendor-log/summary.txt out/vendor-log/failed.txt out/vendor-log/retry.txt dist/logs/ 2>/dev/null || true
+            if [ -s out/vendor-log/failed.txt ]; then
+              while read -r m; do
+                [ -n "$m" ] || continue
+                for l in out/vendor-log/op13-"${m%.ko}".log out/vendor-log/op15-"${m%.ko}".log; do
+                  [ -f "$l" ] && tail -n 400 "$l" > "dist/logs/$(basename "$l").tail"
+                done
+              done < out/vendor-log/failed.txt
+            fi
+          fi
           echo "=== dist ==="
           du -sh dist/* 2>/dev/null || true
 
