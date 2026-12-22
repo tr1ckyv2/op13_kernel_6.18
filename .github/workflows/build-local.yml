@@ -47,11 +47,11 @@ on:
         description: 'Instrumented PGO (opt/pgo.py): off = none; gen = standard CONFIG_PGO_CLANG collection to /proc/pgo_profraw; csgen = Full LTO CS-PGO collection using the pgo_profile .profdata as base profile; use = use the pgo_profile .profdata (-fprofile-use)'
         type: choice
         options:
-          - off
+          - 'off'
           - gen
           - csgen
           - use
-        default: off
+        default: 'off'
       pgo_profile:
         description: 'Merged profile read by use/csgen mode (output of llvm-profdata merge); leave empty to use k618-cache/pgo/vmlinux.profdata'
         type: string
