@@ -62,6 +62,17 @@
 
 每次全绿的 run，镜像存在 runner 的 `k618-cache/out-runs/<run 号>-<提交>/`，同目录里有 SHA256、`gki.config` 和 `pins.lock`（这次实际用到的外部源码提交），保留最近 10 个；`k618-cache/out-latest/` 是最近一次全绿产物。run 摘要里也会给出完整路径。
 
+### PGO 采集自动化（`opt/pgo_collect.sh`、`opt/pgo_merge.sh`）
+
+插桩 PGO 的采集/合并不用手敲 adb 与 llvm-profdata 命令：
+
+1. 手动触发 `mode=full`、`lto=full`、`pgo=gen`、`pgo_profile` 留空；日志确认 `PGO (gen)`、`CONFIG_PGO_CLANG=y`。
+2. 把该 run 的插桩内核装到手机（超过 96 MiB 时用 runner 的 `out/boot/boot-full.img` 做 `fastboot boot`）。
+3. 电脑上运行 `bash opt/pgo_collect.sh -m 15`：等设备、`pgo_reset`、计时、导出 `~/pgo-b1-*.raw` 并校验大小和 magic。设置 `PGO_RUNNER=<ssh目标>` 时会顺带 scp 到 runner 并执行合并。
+4. runner 上合并：`bash opt/pgo_merge.sh b1 <raw>`，生成 `$K618_CACHE/pgo/vmlinux.profdata`（备份 `vmlinux-b1-only.profdata`、`vmlinux-prev.profdata`）。
+5. 触发 `pgo=csgen`（`lto=full`）构建，装入后运行 `bash opt/pgo_collect.sh -k cs -m 15`；runner 上 `bash opt/pgo_merge.sh cs <raw>`，脚本会检查 `Total CS functions > 0`。
+6. 触发 `pgo=use`（`lto=full`）构建，日志确认 `CS-PGO data detected` 与 `profile-use flags added`。
+
 ### 外部源码跟随（`opt/pins.conf`）
 
 上游把每个外部仓库锁在固定提交上，只有上游改锁定值才会更新。`opt/pins.py` 在 full 构建拉源码之前解析各仓库的最新提交，并在构建期改写 `scripts/fetch.sh` 的锁定值：
