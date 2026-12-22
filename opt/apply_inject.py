@@ -865,6 +865,36 @@ def patch_perf_tune():
     print("[opt] perf_tune.py: 注入补丁 -C1 上下文回退（适配 6.18.68）")
 
 
+def patch_vendor_kbuild():
+    """Long include lists: qcacld's Kbuild commands exceed Linux's 128 KB single-argument limit
+    (/bin/sh: Argument list too long) with the long runner workspace path. Dedupe the exported
+    include dirs and, above a threshold, hand the -I flags to clang through a response file (@file)."""
+    rel = "scripts/vendor_kbuild.py"
+    s = read(rel)
+    if "op13 fork: long include list" in s:
+        return
+    old = '\tflags = ["-I$(src)"] + ["-I" + i for i in exported_includes(m)]\n'
+    new = ('\t# op13 fork: long include list — dedupe equal include dirs\n'
+           '\tflags = ["-I$(src)"] + ["-I" + i for i in dict.fromkeys(exported_includes(m))]\n')
+    if s.count(old) != 1:
+        raise SystemExit("[opt] vendor_kbuild.py: flags anchor count != 1")
+    s = s.replace(old, new, 1)
+    old2 = '\twith open(os.path.join(pkgdir, "Kbuild.%s" % base), "w") as k:\n'
+    new2 = ('\t# op13 fork: long include list — -I flags via a clang response file when too long for /bin/sh\n'
+            '\t_long = [f for f in flags if f.startswith("-I")]\n'
+            '\tif len(" ".join(_long)) > 40000:\n'
+            '\t\t_rsp = os.path.join(pkgdir, "Kbuild.%s.rsp" % base)\n'
+            '\t\twith open(_rsp, "w") as _f:\n'
+            '\t\t\t_f.write("\\n".join(f.replace("$(src)", pkgdir) for f in _long) + "\\n")\n'
+            '\t\tflags = [f for f in flags if not f.startswith("-I")] + ["@" + _rsp]\n'
+            '\twith open(os.path.join(pkgdir, "Kbuild.%s" % base), "w") as k:\n')
+    if s.count(old2) != 1:
+        raise SystemExit("[opt] vendor_kbuild.py: Kbuild anchor count != 1")
+    s = s.replace(old2, new2, 1)
+    write(rel, s)
+    print("[opt] vendor_kbuild.py: 注入长 include 列表去重与 clang response file")
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--fetch-only":
         patch_fetch_sh()
@@ -876,6 +906,7 @@ if __name__ == "__main__":
     patch_prep_common()
     patch_perf_tune()
     patch_build_vendor()
+    patch_vendor_kbuild()
     patch_build_walt()
     patch_build_bootimg()
     subprocess.run([sys.executable, "-I", str(root / "opt" / "fast_relink.py"), str(root)], check=True)
