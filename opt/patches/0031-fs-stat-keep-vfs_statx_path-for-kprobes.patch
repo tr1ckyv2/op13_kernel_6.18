@@ -1,0 +1,23 @@
+From: op13 fork <op13@localhost>
+Subject: [PATCH] fs/stat: keep vfs_statx_path out-of-line for Kasumi kprobe
+
+在 ACK 6.18 里 vfs_statx_path() 是 static 辅助函数。LTO（thin 或 full）下
+clang 会把它内联进调用者并从 kallsyms 里去掉。Kasumi Next 的 mount hide
+依赖挂在 vfs_statx_path 上的 kprobe 来投影 statx 的 mount id；没有这个符号，
+kasumi_mount_stat_init() 失败，mount projection 缺少 STATX/UNIQUE，Kagami
+就显示 mount hide unsupported。
+
+把该函数标记为 noinline，使其在 CONFIG_KALLSYMS_ALL=y 下保留在 kallsyms
+中供 kprobe 使用。无功能变化。
+
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -293,7 +293,7 @@ static int statx_lookup_flags(int flags)
+ 	return lookup_flags;
+ }
+ 
+-static int vfs_statx_path(const struct path *path, int flags, struct kstat *stat,
++static noinline int vfs_statx_path(const struct path *path, int flags, struct kstat *stat,
+ 			  u32 request_mask)
+ {
+ 	int error = vfs_getattr(path, stat, request_mask, flags);
