@@ -118,7 +118,7 @@ m = re.search(r'^fetch_sparse (\S+) (\S+) \\\n\s*([0-9a-f]{40})', text, re.M)
 if m:
     pins[m.group(1)] = {"url": m.group(2), "sha": m.group(3), "kind": "sparse"}
 for m in re.finditer(r'^([A-Z0-9]+)_URL=(\S+)\n\1_REV=([0-9a-f]{40})', text, re.M):
-    path = {"KSU": "src/KernelSU-LKM", "NOMOUNT": "src/nomount"}.get(m.group(1))
+    path = {"KSU": "src/KazeSU"}.get(m.group(1))
     if path:
         pins[path] = {"url": m.group(2), "sha": m.group(3), "kind": "var", "var": m.group(1)}
 if len(pins) < 8:

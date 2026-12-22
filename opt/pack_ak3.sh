@@ -26,7 +26,7 @@ REL=$(cat out/gki/include/config/kernel.release 2>/dev/null || true)
 # SM8750 (Oryon) 不支持 32 位 ARM EL0，master 分支自带的 32 位 tools/* 会报 Exec format error；
 # 必须用官方 arm64-tools 分支的 64 位 aarch64 二进制（且 magiskboot v31.1 实机已验证不误拆 75 MiB 内核、
 # 正确平移 96 MiB boot 分区 AVB footer 并原样保留 OTA VBMeta 属性）。
-AK3_CACHE=${AK3_CACHE:-/home/dev/k618/ak3_cache}
+AK3_CACHE=${AK3_CACHE:-${K618_CACHE:-$ROOT/../k618-cache}/ak3_cache}
 AK3_REPO="https://github.com/osm0sis/AnyKernel3.git"
 AK3_BASE_REV=41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
 AK3_ARM64_REV=cc7d2cee9b1b4298f6ab8666eb4486dea342748c

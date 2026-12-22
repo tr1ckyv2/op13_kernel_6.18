@@ -3,7 +3,7 @@
 #
 # fetch.sh 发现目录已有 git 仓库就直接跳过，不核对版本。编译机的 src/、ref_8550/ 跨 run 保留，上游一旦
 # 改了某个锁定版本，这里会一直用旧源码、不报错。版本不符的目录在这里删掉，由 fetch.sh 按锁定版本重新拉取。
-# src/common 不在此处理（workflow 上一段已按锁定 SHA 重置，且整棵树约 2 GB）；KernelSU 由 fetch.sh 自己核对。
+# src/common 不在此处理（workflow 上一段已按锁定 SHA 重置，且整棵树约 2 GB）；KazeSU 由 fetch.sh 自己核对。
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
@@ -33,11 +33,10 @@ PY
 		rm -rf "$path"
 	fi
 done
-# src/nomount：本 fork 以前自己浅克隆（--depth 1），上游 fetch.sh 现在要完整历史（NoMount 的版本号是提交数），
-# 而它见到 HEAD 对得上就跳过：浅克隆的删掉，由 fetch.sh 重新拉取
-if [ "$(git -C src/nomount rev-parse --is-shallow-repository 2>/dev/null || true)" = true ]; then
-	echo "::warning::check_pins: src/nomount 是浅克隆（版本号会算成 1）：删除，由 fetch.sh 带完整历史重新拉取"
-	rm -rf src/nomount
+# src/KazeSU 同理：Kbuild 用 git rev-list --count HEAD 算版本号（管理器会核对），浅克隆会让版本号变成 1
+if [ -d src/KazeSU/.git ] && [ "$(git -C src/KazeSU rev-parse --is-shallow-repository 2>/dev/null || true)" = true ]; then
+	echo "::warning::check_pins: src/KazeSU 是浅克隆（版本号会算错）：删除，由 fetch.sh 带完整历史重新拉取"
+	rm -rf src/KazeSU
 fi
 # src/soc 上的集成提交来自参考移植（ref_8550/patches/soc-sm8550.patch）：参考移植换了版本（上面删掉重拉），
 # 它的补丁可能变了而 SoC 基线没变，fetch.sh 只看顶上那个提交的标题、不会重打。随它一起重拉（opt/pins.conf 跟随

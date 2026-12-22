@@ -4,8 +4,9 @@
 上游 palazik/op13_kernel_6.18 已包含性能层（perf/、tools/perf_tune.py，OP13_PERF=1）、zstd 驱动层和
 op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics、GSI）。这里只放上游没有、
 本 fork 要保留的部分：
-- 内置 KernelSU（tiann/KernelSU，src/KernelSU-LKM；版本见 opt/pins.conf）：tools/prep_common.sh 接入源码，
-  tools/config_gki.sh 打开 opt/gki.conf 的开关并逐条核对（NoMount 自上游 3b496e4 起由上游内置）
+- KazeSU（KazeSU/KazeSU，src/KazeSU；版本见 opt/pins.conf）：scripts/fetch.sh 的上游 KernelSU 拉取块在构建期
+  替换为 KazeSU（不再内置 CONFIG_KSU）；opt/build_kazesu_lkm.sh 在 GKI 编译后构建 LKM，opt/gki.conf 打开它
+  需要的 KPROBES/KALLSYMS/KALLSYMS_ALL/EXT4_FS；NoMount 不内置（构建期去掉上游 fetch/prep/config 的 NoMount 块与开关）
 - fgetpriority（aerath-stuff/fgetpriority，GPL-2.0）：scripts/fetch.sh 注入 src/fgetpriority；tools/prep_common.sh
   接 drivers/fgetpriority（gki_only 首次自动浅克隆）；opt/gki.conf 打开开关，opt/pins.conf 跟 master
 - 内核名后缀 kernel_suffix 与构建标识：scripts/env.sh、tools/config_gki.sh、scripts/build_gki.sh
@@ -22,8 +23,8 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
   LTO_CLANG_FULL（THIN 仍可用，改回即回退）、关闭 MODVERSIONS/GENDWARFKSYMS，tools/config_gki.sh
   的必开检查随之去掉 GENDWARFKSYMS
 CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
---fetch-only <root>：只注入 scripts/fetch.sh 的 fgetpriority 输入，供 workflow 在 opt/pins.py 之前调用；
-  opt/apply.sh 完整注入也会执行同一函数（幂等）。
+--fetch-only <root>：只注入 scripts/fetch.sh（KazeSU 拉取块替换 + fgetpriority 输入），供 workflow 在
+  opt/pins.py 之前调用；opt/apply.sh 完整注入也会执行同一函数（幂等）。
 """
 import os
 import pathlib
@@ -54,25 +55,28 @@ PARALLEL_STRIP_BLOCK = r'''# op13: parallel strip+sign（xargs -P，任一失败
 
 '''
 
-KSU_BLOCK = r'''# ---- op13 fork: KernelSU 内置（opt/apply.sh 注入；上游改成了可加载模块 scripts/build_ksu_lkm.sh）----
-# 源码用上游 scripts/fetch.sh 锁定的 tiann/KernelSU（src/KernelSU-LKM），按其 kernel/setup.sh 的方式
-# 接入 drivers/kernelsu（链接、Makefile 一行、drivers 菜单里的 Kconfig）；链接保留 KernelSU 自己的
-# git 树，其 Kbuild 从中算版本号。CONFIG_KSU 由 opt/gki.conf 打开（tools/config_gki.sh 注入）
-KSU_SRC=$ROOT/src/KernelSU-LKM/kernel
-[ -f "$KSU_SRC/Kbuild" ] || { echo "KernelSU: $KSU_SRC missing (scripts/fetch.sh)"; exit 1; }
-ln -sfn ../../KernelSU-LKM/kernel "$C/drivers/kernelsu"
-[ -f "$C/drivers/kernelsu/Kbuild" ] || { echo "KernelSU: drivers/kernelsu link broken"; exit 1; }
-grep -q 'kernelsu/' "$C/drivers/Makefile" || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$C/drivers/Makefile"
-grep -q 'source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig" \
-	|| sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig"
-[ "$(grep -c 'source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig")" = 1 ] \
-	|| { echo "KernelSU: Kconfig edit failed"; exit 1; }
-# 它注入 init.rc 的片段里加上 HMBird 管理器关闭（opt/ksu_rc.py：一加 13 的 ROM 没有其插件，6.18 上崩溃循环）。
-# 先还原这个文件：src/KernelSU-LKM 跨 run 保留，上次的改动不能叠加
-git -C "$ROOT/src/KernelSU-LKM" checkout -q -- kernel/runtime/ksud_integration.c
-python3 -I "$ROOT/opt/ksu_rc.py" "$ROOT/src/KernelSU-LKM"
-echo "KernelSU: tiann $(git -C "$ROOT/src/KernelSU-LKM" rev-parse --short HEAD) built in as drivers/kernelsu"
-
+KAZESU_FETCH_BLOCK = r'''# op13 fork: KazeSU（KazeSU/KazeSU）替代官方 KernelSU；内核侧编成可加载模块（opt/build_kazesu_lkm.sh：
+# KPM + stealth + KPROBES_HIDE；不构建 SUSFS guard LKM），不再编进内核。当前锁定 tag v1.0.2（opt/pins.conf
+# 跟 main，pins.py 通过 KSU_URL/KSU_REV 改写）。完整历史（blobless）：KazeSU 的 Kbuild 用
+# `git rev-list --count HEAD` 与 tag 计算版本号，管理器据此核对。
+KSU_URL=https://github.com/KazeSU/KazeSU.git
+KSU_REV=6b9209f5d76b38c5f91ac28fa151c9736ec0da09
+fetch_ksu() {
+    local path=src/KazeSU
+    if [ "$(git -C "$path" rev-parse -q --verify HEAD 2> /dev/null)" = "$KSU_REV" ]; then
+        echo "$path: present ($(git -C "$path" rev-parse --short HEAD))"
+        return
+    fi
+    if [ ! -d "$path/.git" ]; then
+        git clone -q --filter=blob:none --no-checkout "$KSU_URL" "$path"
+    else
+        git -C "$path" fetch -q --tags --filter=blob:none origin
+    fi
+    git -C "$path" -c advice.detachedHead=false checkout -q "$KSU_REV"
+    echo "$path: $(git -C "$path" rev-parse --short HEAD) ($(git -C "$path" describe --tags 2>/dev/null || echo no-tag))"
+}
+fetch_ksu &
+ksu_pid=$!
 '''
 
 FGETPRIORITY_URL = "https://github.com/aerath-stuff/fgetpriority.git"
@@ -254,7 +258,7 @@ done
 '''
 
 VENDOR_CACHE_HEAD = r'''# ---- op13: vendor-prep-cache（opt/apply.sh 注入）----
-VPCACHE=/home/dev/k618/vendor-prep-cache
+VPCACHE=${OP13_VENDOR_CACHE:-${K618_CACHE:-$ROOT/../k618-cache}/vendor-prep-cache}
 if [ "${OP13_NO_VENDOR_CACHE:-0}" = "1" ]; then
 	echo "[opt] vendor-prep-cache 已禁用（OP13_NO_VENDOR_CACHE=1）"
 else
@@ -491,21 +495,57 @@ def mods_drop():
 def patch_fetch_sh():
     rel = "scripts/fetch.sh"
     s = read(rel)
-    if "# op13 fork: fgetpriority" in s:
-        return
-    anchor = ")\n\nfetch() {\n"
-    if s.count(anchor) != 1:
-        raise SystemExit("[opt] fetch.sh: INPUTS end anchor count != 1")
-    block = (
-        "\t# op13 fork: fgetpriority（aerath-stuff/fgetpriority，GPL-2.0）内置 drivers/fgetpriority；\n"
-        "\t# opt/apply_inject.py 注入；opt/pins.conf 可跟 master，此处必须是 40 位 SHA 供 pins.py/check_pins 解析\n"
-        f"\t\"src/fgetpriority|{FGETPRIORITY_URL}|{FGETPRIORITY_SHA}\"\n"
-    )
-    s = s.replace(anchor, block + anchor, 1)
-    if s.count("src/fgetpriority|") != 1:
-        raise SystemExit("[opt] fetch.sh: fgetpriority input anchor count != 1")
-    write(rel, s)
-    print("[opt] fetch.sh: 注入 src/fgetpriority（40 位 SHA / pins.py 可解析）")
+    changed = False
+    if "# op13 fork: KazeSU" not in s:
+        start = "# KernelSU: the official one (tiann/KernelSU)"
+        end = "ksu_pid=$!\n"
+        i = s.find(start)
+        if i < 0 or s.count(start) != 1 or s.count("KSU_URL=https://github.com/tiann/KernelSU.git") != 1:
+            raise SystemExit("[opt] fetch.sh: KernelSU block anchors not found")
+        j = s.find(end, i)
+        if j < 0 or s.count(end) != 1:
+            raise SystemExit("[opt] fetch.sh: KernelSU block end not found")
+        s = s[:i] + KAZESU_FETCH_BLOCK + s[j + len(end):]
+        if s.count("local path=src/KazeSU") != 1 or "KernelSU: the official one" in s:
+            raise SystemExit("[opt] fetch.sh: KazeSU replacement failed")
+        changed = True
+        print("[opt] fetch.sh: KernelSU 拉取块替换为 KazeSU（src/KazeSU，pin 可由 opt/pins.py 改写）")
+    if "# op13 fork: NoMount removed" not in s:
+        start = "# NoMount (maxsteeel/nomount):"
+        end = "nomount_pid=$!\n"
+        i = s.find(start)
+        if i < 0 or s.count(start) != 1:
+            raise SystemExit("[opt] fetch.sh: NoMount block start not found")
+        j = s.find(end, i)
+        if j < 0 or s.count(end) != 1:
+            raise SystemExit("[opt] fetch.sh: NoMount block end not found")
+        s = s[:i] + "# op13 fork: NoMount removed（opt/apply_inject.py：内核不内置 NoMount）\n" + s[j + len(end):]
+        old_wait = 'for p in "${pids[@]}" "$msm_pid" "$ksu_pid" "$nomount_pid"; do wait "$p"; done\n'
+        new_wait = 'for p in "${pids[@]}" "$msm_pid" "$ksu_pid"; do wait "$p"; done\n'
+        if old_wait in s:
+            s = s.replace(old_wait, new_wait, 1)
+        elif new_wait not in s:
+            raise SystemExit("[opt] fetch.sh: nomount wait line not found")
+        if "nomount_pid" in s or "fetch_nomount" in s:
+            raise SystemExit("[opt] fetch.sh: NoMount residue after removal")
+        changed = True
+        print("[opt] fetch.sh: NoMount 拉取块已移除")
+    if "# op13 fork: fgetpriority" not in s:
+        anchor = ")\n\nfetch() {\n"
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] fetch.sh: INPUTS end anchor count != 1")
+        block = (
+            "\t# op13 fork: fgetpriority（aerath-stuff/fgetpriority，GPL-2.0）内置 drivers/fgetpriority；\n"
+            "\t# opt/apply_inject.py 注入；opt/pins.conf 可跟 master，此处必须是 40 位 SHA 供 pins.py/check_pins 解析\n"
+            f"\t\"src/fgetpriority|{FGETPRIORITY_URL}|{FGETPRIORITY_SHA}\"\n"
+        )
+        s = s.replace(anchor, block + anchor, 1)
+        if s.count("src/fgetpriority|") != 1:
+            raise SystemExit("[opt] fetch.sh: fgetpriority input anchor count != 1")
+        changed = True
+        print("[opt] fetch.sh: 注入 src/fgetpriority（40 位 SHA / pins.py 可解析）")
+    if changed:
+        write(rel, s)
 
 
 def patch_env_sh():
@@ -552,6 +592,20 @@ def patch_config_gki():
         print("[opt] config_gki.sh: KNAME 动态化（kernel_suffix）")
     elif new_kn not in s:
         raise SystemExit("[opt] config_gki.sh: 未找到 KNAME 行")
+    if "-e NOMOUNT" in s or "NOMOUNT TMPFS_XATTR" in s:
+        old_cfg = "-d HWMON -d CORESIGHT -e PID_IN_CONTEXTIDR -e CMDLINE_EXTEND -e NOMOUNT -e TMPFS_XATTR -e TMPFS_POSIX_ACL"
+        new_cfg = "-d HWMON -d CORESIGHT -e PID_IN_CONTEXTIDR -e CMDLINE_EXTEND -e TMPFS_XATTR -e TMPFS_POSIX_ACL"
+        old_chk = "CMDLINE_EXTEND NOMOUNT TMPFS_XATTR"
+        new_chk = "CMDLINE_EXTEND TMPFS_XATTR"
+        if s.count(old_cfg) != 1 or s.count(old_chk) != 1:
+            raise SystemExit("[opt] config_gki.sh: NoMount 开关/CHECK 锚点不符")
+        s = s.replace(old_cfg, new_cfg, 1).replace(old_chk, new_chk, 1)
+        old_note = "# NoMount built in (tools/prep_common.sh), and tmpfs with extended attributes and ACLs: KernelSU's\n"
+        if old_note in s:
+            s = s.replace(old_note, "# tmpfs with extended attributes and ACLs: KernelSU's\n", 1)
+        if "-e NOMOUNT" in s or " NOMOUNT " in s or "NoMount" in s:
+            raise SystemExit("[opt] config_gki.sh: NoMount residue after removal")
+        print("[opt] config_gki.sh: 移除上游 -e NOMOUNT 与 CHECK 中的 NOMOUNT")
     if "op13 fork: opt/gki.conf 开关" not in s:
         anchor = '$M olddefconfig >> "$O/../gki-config.log" 2>&1\n'
         if s.count(anchor) != 1:
@@ -627,14 +681,28 @@ def patch_prep_common():
             raise SystemExit("[opt] prep_common.sh: perf_tune.py 调用不在 built-in initramfs 锚点之前")
         ins += THINLTO_BLOCK
         print("[opt] prep_common.sh: 注入 LTO 链接参数（opt/thinlto.py）")
-    if "op13 fork: KernelSU 内置" not in s:
-        ins += KSU_BLOCK
-        print("[opt] prep_common.sh: 注入内置 KernelSU（src/KernelSU-LKM）")
     if "op13 fork: fgetpriority 内置" not in s:
         ins += FGETPRIORITY_BLOCK
         print("[opt] prep_common.sh: 注入内置 fgetpriority（drivers/fgetpriority + gki_only 自动拉源码）")
-    if ins:
-        write(rel, s.replace(anchor, ins + anchor, 1))
+    nm_changed = False
+    if "# op13 fork: NoMount removed" not in s:
+        nm_start = "# NoMount built in (src/nomount, scripts/fetch.sh pins it)"
+        nm_end = 'echo "NoMount: $(git -C "$ROOT/src/nomount" describe --tags) as fs/nomount"\n'
+        i = s.find(nm_start)
+        if i < 0 or s.count(nm_start) != 1:
+            raise SystemExit("[opt] prep_common.sh: NoMount block start not found")
+        j = s.find(nm_end, i)
+        if j < 0 or s.count(nm_end) != 1:
+            raise SystemExit("[opt] prep_common.sh: NoMount block end not found")
+        s = s[:i] + "# op13 fork: NoMount removed（opt/apply_inject.py：内核不内置 NoMount）\n" + s[j + len(nm_end):]
+        if "NM_SRC" in s or "src/nomount" in s:
+            raise SystemExit("[opt] prep_common.sh: NoMount residue after removal")
+        nm_changed = True
+        print("[opt] prep_common.sh: NoMount 内置块已移除（不接 fs/nomount）")
+    if ins or nm_changed:
+        if ins:
+            s = s.replace(anchor, ins + anchor, 1)
+        write(rel, s)
 
 
 def patch_build_vendor():

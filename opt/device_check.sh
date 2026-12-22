@@ -30,7 +30,7 @@ say boot_completed_s "${b:-unknown (dmesg no longer starts at 0)}"
 
 echo "## kernel"
 cfg() { zcat /proc/config.gz 2>/dev/null | grep -E "^CONFIG_$1=|^# CONFIG_$1 is not set" | head -1; }
-say config "$(cfg LTO_CLANG_THIN) | $(cfg AUTOFDO_CLANG) | $(cfg MODVERSIONS) | $(cfg KSU) | $(cfg NOMOUNT) | $(cfg MEMCOMP)"
+say config "$(cfg LTO_CLANG_THIN) | $(cfg AUTOFDO_CLANG) | $(cfg MODVERSIONS) | $(cfg KPROBES) | $(cfg KALLSYMS_ALL) | $(cfg EXT4_FS) | $(cfg MEMCOMP)"
 ctx=$(cat /proc/self/attr/current 2>/dev/null)
 check kernelsu "$([ "$ctx" = u:r:ksu:s0 ] && echo 0 || echo 1)" "$ctx"
 nmod=$(wc -l < /proc/modules)

@@ -5,13 +5,15 @@
 ## 规则
 
 - 上游的 `scripts/`、`tools/` 不改：fork 的改动都在 `opt/` 里，由 `opt/apply.sh` 在构建时注入，构建结束后还原。
-- 只在自托管编译机上构建（`.github/workflows/build-local.yml`，runner 标签 `k618`）。
+- 只在自托管编译机上构建（`.github/workflows/build-local.yml`，runner 标签 `[self-hosted, Linux, X64]`，所有构建固定 `-j6`）。
+- 上游的 `README.md`、`.github/workflows/build.yml` 也保留上游原样（上游自带的官方 KernelSU LKM 流程）；fork 根方案与实际构建只看 `opt/` 和 `build-local.yml`。
 
 ## 和上游的区别
 
 | 项目 | 内容 | 位置 |
 |:--|:--|:--|
-| KernelSU | 官方 tiann/KernelSU 编进内核，不是可加载模块；HMBird 管理器在 init.rc 片段里永久关闭 | `opt/apply_inject.py`、`opt/ksu_rc.py` |
+| KazeSU（LKM） | [KazeSU/KazeSU](https://github.com/KazeSU/KazeSU) 作为可加载模块：`out/kazesu-lkm/android17-6.18_kernelsu.ko`（KPM + stealth + KPROBES_HIDE + tracepoint hook，无 SUSFS），由 `opt/build_kazesu_lkm.sh` 在 GKI 编译后对着本内核构建；KernelSU 不再编进内核（`CONFIG_KSU` 不打开）。HMBird 管理器在 KazeSU 的 init.rc 片段里永久关闭（编译前用 `opt/ksu_rc.py` 打到 `src/KazeSU`） | `opt/build_kazesu_lkm.sh`、`opt/check_lkm.py`、`opt/ksu_rc.py`、`opt/kazesu_nosusfs.py`、`opt/gki.conf` |
+| NoMount / SUSFS | 内核不内置 NoMount（构建期由 `opt/apply_inject.py` 去掉上游 fetch 的 `src/nomount`、prep 的 `fs/nomount` 接入和 config 的 `CONFIG_NOMOUNT`），也不构建/加载 SUSFS guard LKM；KazeSU 的 SUSFS extension 注册与 `susfs_extension.o` 由 `opt/kazesu_nosusfs.py` 在编译 kernelsu.ko 前删除，模块里没有 SUSFS 扩展/符号/字符串 | `opt/apply_inject.py`、`opt/kazesu_nosusfs.py`、`opt/gki.conf` |
 | ThinLTO | 保留（上游已去掉）；`MODVERSIONS` 随之关闭，gki_only 由 ABI 指纹护栏把关 | `opt/thinlto.py`、`opt/gki.conf` |
 | GKI 小改动 | Oryon 按 BBML2 no-abort 处理（实验）。page fault 等 I/O 后仍在 per-VMA 锁下重试（Barry Song v2 的 1、2、4、5）已合入上游，由上游 `tools/perf_tune.py` 施加（`OP13_PERF=1`） | `opt/common_fix.py` |
 | 热路径 `-O3` | 上游 `tools/perf_tune.py` 的 `-O3` 名单之外的补充：`mm/{vma,mmap,huge_memory,madvise}.o`、`arch/arm64/mm/contpte.o`，以及打开 memcomp 时的 `zsmalloc.o`、`memcomp.o`。同样只在 `OP13_PERF=1`（名单标记存在）时追加 | `opt/common_fix.py` |
@@ -23,25 +25,47 @@
 | AVB | 96 MiB 直刷镜像，AVB 属性取自原厂 vbmeta | `opt/pack_avb.sh`、`opt/avb-props.conf` |
 | memcomp（实验，默认关） | 匿名页和 shmem 压缩后存内存、不经过 swap，代替 zram | `opt/memcomp/` |
 
+### KazeSU 模块（LKM）
+
+- `mode=full` / `gki_only` 在 Boot image 之后编出 `kernelsu.ko` 一个模块，放在 `out/kazesu-lkm/`，同时进 artifact（`dist/android17-6.18_*.ko`）和 runner 缓存目录 `k618-cache/out-latest/`、`k618-cache/out-runs/<run>-<sha>/`（`out-runs` 里另附 `kazesu-lkm.sha256`）。
+- 不构建 SUSFS guard LKM；`opt/kazesu_nosusfs.py` 在编译前删掉 `extension.c` 的 SUSFS 名称/handler/注册和 Kbuild 的 `susfs_extension.o`（先 `git checkout` 还原两个文件，编译后 workflow 再还原）。`kernelsu.ko` 里没有 SUSFS 符号或字符串，构建脚本会断言检查。
+- 内核侧只保留 KazeSU 需要的开关：`CONFIG_KPROBES=y`、`CONFIG_KALLSYMS=y`、`CONFIG_KALLSYMS_ALL=y`、`CONFIG_EXT4_FS=y`；`CONFIG_KSU` 不设，KernelSU 不编进内核。
+- `kernelsu.ko` 用 `CONFIG_KPM=y`、`CONFIG_KSU_STEALTH=y`（并通过 `KCFLAGS` 传 `-DCONFIG_KSU_STEALTH=1`）、`CONFIG_KSU_KPROBES_HIDE=y`、`CONFIG_KSU_TRACEPOINT_HOOK=y` 编译；KPM / stealth / KPROBES_HIDE 都在模块里。
+- 模块清空 `Module.symvers` 重跑 modpost（`__versions` 为空/不存在），由 ksuinit / `ksud insmod` 在加载时从 `/proc/kallsyms` 重定位符号；`opt/check_lkm.py` 会逐符号对照本次 `vmlinux` 核对。
+- 源码 `src/KazeSU` 由 `scripts/fetch.sh`（opt 构建期把上游 KernelSU 块替换成 KazeSU）拉取，`opt/pins.conf` 跟 `main`（当前锁定 v1.0.2；仓库里混有 v4.x 等旧 tag，不按 tag 选；`pins=upstream` 用 `fetch.sh` 里的锁定提交）。
+
+安装用法：
+
+1. 装 [KazeSU Releases](https://github.com/KazeSU/KazeSU/releases) 的管理器 APK。
+2. 管理器安装时选 **Use local LKM file**，指定 `android17-6.18_kernelsu.ko`（写 `init_boot`），重启。
+3. 管理器里打开 KPM / Kernel Extension（CPU、版本、AVC、mount 等隐藏）和 stealth；或 `ksud stealth enable`。
+4. 不要加载 SUSFS guard LKM，也不要用管理器的 SUSFS 功能（本 fork 不构建、不带 SUSFS）。
+
 ## 构建（workflow 输入）
 
 | 输入 | 说明 |
 |:--|:--|
-| `mode` | `full` 完整编译；`gki_only` 只重编 GKI（约 3 分钟，模块复用上一次 full）；`repack_only` 只重新打包 |
+| `mode` | 默认 `auto`：首次（无 full 缓存）跑 `full` 把一切缓存下来，之后自动走 `gki_only`（约 3 分钟，模块复用上一次 full）；也可手选 `full`（更新全部源码/模块）、`gki_only`、`repack_only`（约 1 分钟） |
 | `pins` | `follow`（默认）：按 `opt/pins.conf` 跟随各外部仓库的最新提交；`upstream`：用上游 `scripts/fetch.sh` 的锁定值，新版本编不过时用它退回 |
 | `memcomp` | 打开 memcomp（见下文）；切换后必须跑 `full` |
-| `upload_image` | 把 96 MiB 镜像也传进 artifact。编译机到 GitHub 的上行只有约 85 KB/s，默认不传 |
-| `daily_mode`、`clean_build`、`jobs`、`kernel_suffix` | 同上游 |
+| `upload_image` | 把 96 MiB 镜像也传进 GitHub artifact；不勾时只留在 runner 的 `k618-cache/out-runs/` |
+| `daily_mode`、`clean_build`、`kernel_suffix` | 同上游；`clean_build` 还会清 `vendor-prep-cache`，但保留 ccache |
+
+### Runner 与缓存
+
+- runner 标签 `[self-hosted, Linux, X64]`。所有编译固定 `-j6`（`JOBS=6`、`OP13_LTO_JOBS=6`），不能从 workflow 输入改。
+- 持久缓存都在仓库旁的 `k618-cache/`（`${{ github.workspace }}/../k618-cache`）：`ccache/`、`vendor-prep-cache/`、`ak3_cache/`、`avb_pack/`、`host-tools/`、`out-latest/`、`out-runs/`；`src/`、`ref_8550/`、`out/` 也跨 run 留在工作区里。
+- 新 runner 第一次（`mode=auto` 自动选 `full`）：`opt/setup_runner.sh` 会自动安装缺失依赖（LLVM 22、pahole 1.30、bindgen 0.72.1、Rust 1.91.1、build-essential 等 apt 包；需要 root 或免密 sudo），并把全部源码、模块、ccache 缓存好。之后 `auto` 自动走 `gki_only`（约 3 分钟）；要更新全部源码/模块时手选 `full`。
 
 ### 取镜像
 
-每次全绿的 run，镜像存在编译机的 `/home/dev/k618/out-runs/<run 号>-<提交>/`，同目录里有 SHA256、`gki.config` 和 `pins.lock`（这次实际用到的外部源码提交），保留最近 10 个。Windows 上打开"此电脑"里的网络位置 **g615lm (VM 根目录)**，进入 `home\dev\k618\out-runs\` 即可。run 摘要里也会给出路径。
+每次全绿的 run，镜像存在 runner 的 `k618-cache/out-runs/<run 号>-<提交>/`，同目录里有 SHA256、`gki.config` 和 `pins.lock`（这次实际用到的外部源码提交），保留最近 10 个；`k618-cache/out-latest/` 是最近一次全绿产物。run 摘要里也会给出完整路径。
 
 ### 外部源码跟随（`opt/pins.conf`）
 
 上游把每个外部仓库锁在固定提交上，只有上游改锁定值才会更新。`opt/pins.py` 在 full 构建拉源码之前解析各仓库的最新提交，并在构建期改写 `scripts/fetch.sh` 的锁定值：
 
-- 跟最新：KernelSU（main）、NoMount（master）、ACK（android17-6.18-lts）、一加 13 的源码（sm8750 分支）、参考移植 ref_8550（main）、touch-drivers（最新的 SM8750 发布 tag）、mkbootimg。
+- 跟最新：KazeSU（main）、ACK（android17-6.18-lts）、一加 13 的源码（sm8750 分支）、参考移植 ref_8550（main）、touch-drivers（最新的 SM8750 发布 tag）、mkbootimg。
 - 跟参考移植：一加 15 的 SoC 和模块源码取 ref_8550 provenance 里记录的提交，因为参考移植的 6.18 修复是对着这两棵树写的。
 - 不跟：clang 工具链（换编译器会改变代码生成，AutoFDO 采样也是对着它做的）、avbtool（按提交 + SHA256 锁定，属于供应链保护）。
 - 只报告：打成补丁移植进来的 memcomp，以及上游 fork 本身。它们有新提交时，run 摘要里会标出来，需要手工合并或重新移植。

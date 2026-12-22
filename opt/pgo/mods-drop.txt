@@ -9,5 +9,5 @@
 # NULL 解引用 panic（c7cda6c pgo=use 镜像 boot 到约 42 s 时实崩）。
 #
 # 只在 OP13_PGO=gen/use 时裁掉；非 PGO 构建保持原样。mm 与内核镜像、PGO profile
-# 都不受影响，/home/dev/k618/pgo/vmlinux.profdata 可直接复用（OOT 模块本来不插桩）。
+# 都不受影响，k618-cache/pgo/vmlinux.profdata 可直接复用（OOT 模块本来不插桩）。
 oplus_btuart_ux

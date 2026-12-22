@@ -68,7 +68,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 # ---- avbtool / 测试密钥 ----
-TOOLS=${AVB_TOOLS:-/home/dev/k618/avb_pack}
+TOOLS=${AVB_TOOLS:-${K618_CACHE:-$ROOT/../k618-cache}/avb_pack}
 mkdir -p "$TOOLS"
 # avbtool 锁定到 platform/external/avb 的固定提交并校验 SHA256（avbtool 1.3.0），文件名带提交号：
 # 换版本时改这两行即可，旧缓存不会被误用
