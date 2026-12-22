@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'auto=首次（没有 full 缓存）跑 full 把一切缓存下来，之后自动走 gki_only（约 3 分钟）；full=完整编译+打包；gki_only=仅重编 GKI+打包；repack_only=仅热重打包（约 1 分钟）'
+        description: 'auto: on the first run (no full cache), run full to cache everything, then switch to gki_only (~3 min); full: full build + package; gki_only: rebuild GKI only + package; repack_only: repack only (~1 min)'
         type: choice
         options:
           - auto
@@ -17,34 +17,34 @@ on:
           - repack_only
         default: auto
       daily_mode:
-        description: '日用模式：构建期去掉 op13_hold_reboot=1、op13_deadline=60 与覆盖性 panic=0'
+        description: 'Daily mode: remove op13_hold_reboot=1, op13_deadline=60 and the catch-all panic=0 at build time'
         type: boolean
         default: true
       clean_build:
-        description: '干净全量重建：清理 out/、dist/ 与 vendor-prep-cache（ccache 保留）并重置 src/common'
+        description: 'Clean rebuild: remove out/, dist/ and vendor-prep-cache (ccache is kept) and reset src/common'
         type: boolean
         default: false
       kernel_suffix:
-        description: '内核后缀（默认 oneplus13-4k-aosp17；同步用于 Artifact 名与 uname -r LOCALVERSION，修改后缀须跑 mode=full）'
+        description: 'Kernel suffix (default oneplus13-4k-aosp17; also used in the Artifact name and uname -r LOCALVERSION; changing it requires mode=full)'
         type: string
         default: 'oneplus13-4k-aosp17'
       pins:
-        description: '外部源码：follow=按 opt/pins.conf 跟随各仓库最新提交（KazeSU、ACK LTS、参考移植等）；upstream=用上游 scripts/fetch.sh 的锁定值'
+        description: 'External sources: follow = track the latest commits from opt/pins.conf (KazeSU, ACK LTS, reference port, etc.); upstream = use the pinned commits in upstream scripts/fetch.sh'
         type: choice
         options:
           - follow
           - upstream
         default: follow
       memcomp:
-        description: '实验：memcomp 代替 zram（匿名页/shmem 压缩后存内存、不用 swap、lz4；去掉一加 hybridswap 等 4 个模块）。切换须跑 mode=full'
+        description: 'Experimental: memcomp replaces zram (anonymous/shmem pages are compressed in memory, no swap, lz4; removes 4 modules such as OnePlus hybridswap). Switching requires mode=full'
         type: boolean
         default: false
       upload_image:
-        description: '把 96 MiB 直刷镜像也传进 GitHub artifact；不勾时镜像只留在 runner 的 k618-cache/out-runs/ 目录'
+        description: 'Also upload the 96 MiB direct-flash image to GitHub artifacts; when unchecked, the image stays only in the runner k618-cache/out-runs/ directory'
         type: boolean
         default: false
       pgo:
-        description: '插桩 PGO（opt/pgo.py）：off=不用；gen=普通 CONFIG_PGO_CLANG 收集 /proc/pgo_profraw；csgen=用 pgo_profile 的 .profdata 作基础 profile 的 Full LTO CS-PGO 收集；use=用 pgo_profile 的 .profdata（-fprofile-use）'
+        description: 'Instrumented PGO (opt/pgo.py): off = none; gen = standard CONFIG_PGO_CLANG collection to /proc/pgo_profraw; csgen = Full LTO CS-PGO collection using the pgo_profile .profdata as base profile; use = use the pgo_profile .profdata (-fprofile-use)'
         type: choice
         options:
           - off
@@ -53,11 +53,11 @@ on:
           - use
         default: off
       pgo_profile:
-        description: 'use/csgen 模式读取的合并 profile（llvm-profdata merge 产物）；留空用 k618-cache/pgo/vmlinux.profdata'
+        description: 'Merged profile read by use/csgen mode (output of llvm-profdata merge); leave empty to use k618-cache/pgo/vmlinux.profdata'
         type: string
         default: ''
       lto:
-        description: 'LTO 模式：thin=ThinLTO（默认）；full=Full LTO；none=关闭 LTO'
+        description: 'LTO mode: thin = ThinLTO (default); full = Full LTO; none = disable LTO'
         type: choice
         options:
           - thin
