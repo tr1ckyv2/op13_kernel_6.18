@@ -1,0 +1,22 @@
+From: Andrzej Perczak <linux@andrzejperczak.com>
+Subject: [PATCH] alarmtimer: minimize wakeup time
+
+来自 WildKernels/kernel_patches（common/minimise_wakeup_time.patch），
+原作者 xNombre，适用于 ACK 6.18.67（android17-6.18-lts，3a182c76）。
+
+alarmtimer_suspend() 在最近的 alarm 不足 2 s 到期时，总是把唤醒事件设成固定
+2 s。改为 min + 1 ms，让系统按实际到期时间进入睡眠，不再多保持唤醒。
+
+Signed-off-by: Andrzej Perczak <linux@andrzejperczak.com>
+Signed-off-by: Zlatan Radovanovic <zlatan.radovanovic@fet.ba>
+--- a/kernel/time/alarmtimer.c
++++ b/kernel/time/alarmtimer.c
+@@ -255,7 +255,7 @@ static int alarmtimer_suspend(struct device *dev)
+ 		return 0;
+ 
+ 	if (ktime_to_ns(min) < 2 * NSEC_PER_SEC) {
+-		pm_wakeup_event(dev, 2 * MSEC_PER_SEC);
++		pm_wakeup_event(dev, ktime_to_ms(min) + 1);
+ 		return -EBUSY;
+ 	}
+ 

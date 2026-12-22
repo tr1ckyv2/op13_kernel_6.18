@@ -17,8 +17,8 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
   在 op13 树上、上游的修复之后、存缓存之前调用（显示驱动由 build_display.sh 从这棵树拷，一并生效）
 - memcomp（OP13_MEMCOMP=1）：tools/prep_common.sh 打 opt/memcomp/*.patch，tools/config_gki.sh 并入
   opt/memcomp/gki.conf、perf/gki.conf 去掉 zram 开关，模块裁剪并入 opt/memcomp/mods-drop.txt
-- opt/patches/*.patch：Linux 7.0 folio_zero_user 连续页清零的反移植（arm64 clear_pages()），
-  OP13_PERF=1 时由 tools/prep_common.sh 按序 git apply（memcomp 之后、common_fix.py 之前）
+- opt/patches/*.patch：本 fork 的内核补丁（各文件头写明来源与作用；含 0001 的 folio_zero_user 反移植、
+  0029/0030 的待机唤醒补丁），OP13_PERF=1 时由 tools/prep_common.sh 按序 git apply（memcomp 之后、common_fix.py 之前）
 - LTO（上游 093bbed 去掉了 ThinLTO）：tools/prep_common.sh 调用 opt/thinlto.py，opt/gki.conf 打开
   LTO_CLANG_FULL（THIN 仍可用，改回即回退）、关闭 MODVERSIONS/GENDWARFKSYMS，tools/config_gki.sh
   的必开检查随之去掉 GENDWARFKSYMS
@@ -207,7 +207,7 @@ if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
 	grep -q '^config MEMCOMP$' "$C/mm/Kconfig" || { echo "memcomp: mm/Kconfig has no MEMCOMP"; exit 1; }
 	echo "memcomp: $(ls "$ROOT"/opt/memcomp/*.patch | wc -l) patches applied to src/common"
 fi
-# ---- op13 fork: opt/patches/*.patch（Linux 7.0 folio_zero_user 连续页清零的反移植）----
+# ---- op13 fork: opt/patches/*.patch（各补丁文件头写明来源与作用）----
 # memcomp 之后、common_fix.py 之前；PERF=0（perf_tune.py 没跑）时不打。有一个打不上就中止
 if [ "${PERF:-1}" = 1 ] && ls "$ROOT"/opt/patches/*.patch >/dev/null 2>&1; then
 	for p in "$ROOT"/opt/patches/*.patch; do

@@ -1,0 +1,38 @@
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Subject: [PATCH] PM / freezer: reduce freeze timeout to 1 second for Android
+
+来自 WildKernels/kernel_patches（common/reduce_freeze_timeout.patch），
+原作者 Sultan Alsawaf，适用于 ACK 6.18.67（android17-6.18-lts，3a182c76）。
+
+Android 冻结进程通常在 100 ms 内完成；超过 1 s 说明剩下的进程在等已冻结的
+进程，继续等 20 s 只会白耗电。冻结超时改为 1 s，并让 pm_freeze_timeout
+的 sysfs 写入不再生效（store 直接返回 n，无用的解析代码一并去掉）。
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+--- a/kernel/power/main.c
++++ b/kernel/power/main.c
+@@ -976,12 +976,7 @@ static ssize_t pm_freeze_timeout_store(struct kobject *kobj,
+ 				       struct kobj_attribute *attr,
+ 				       const char *buf, size_t n)
+ {
+-	unsigned long val;
+-
+-	if (kstrtoul(buf, 10, &val))
+-		return -EINVAL;
+-
+-	freeze_timeout_msecs = val;
++	/* op13 fork: keep the freeze timeout fixed at one second */
+ 	return n;
+ }
+ 
+--- a/kernel/power/process.c
++++ b/kernel/power/process.c
+@@ -25,7 +25,7 @@
+ /*
+  * Timeout for stopping processes
+  */
+-unsigned int __read_mostly freeze_timeout_msecs = 20 * MSEC_PER_SEC;
++unsigned int __read_mostly freeze_timeout_msecs = MSEC_PER_SEC;
+ 
+ static int try_to_freeze_tasks(bool user_only)
+ {
