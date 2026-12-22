@@ -518,6 +518,42 @@ FIXES = [
      "\t/* op13 fork: chaos-sensor: frame_group register (opt/vendor_fix.py) */\n"
      "\tWRITE_ONCE(chaos_vendor_frame_hint_fn, chaos_fbg_frame_hint);\n",
      "chaos-sensor: frame_group register"),
+    # ---- op13 fork: LTPO min fps'i SA/SM modlarında 1 Hz'e sabitle ----
+    # ColorOS HWC her karede CONNECTOR_PROP_ADFR_MIN_FPS ile 30/120 yazıp ADFR'yi 90/30'a geri
+    # çekiyor; mod geçişlerinde status_reset de sa_min_fps'i refresh_rate'e sıfırlıyor. SA/SM
+    # modlarının min-fps tablosunda 1 Hz var (120 SA, 90 SA, 60 SM); OA modunda yok, o yüzden
+    # yalnızca son tablo girişi <= 1 olan SA/SM modlarında 1'e sabitleniyor.
+    # 1) HWC'nin min_fps değerini prop_val içinde 1'e çevir (tablo 1 Hz destekliyorsa)
+    ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
+     "\t\t\tif (prop_val & OPLUS_ADFR_SA_MIN_FPS_MAGIC) {\n"
+     "\t\t\t\tif (display->panel->cur_mode->timing.refresh_rate == 144) {\n",
+     "\t\t\t/* op13 fork: pin ADFR min fps to 1 Hz in SA/SM modes (opt/vendor_fix.py) */\n"
+     "\t\t\tif ((display->panel->cur_mode->timing.h_skew == STANDARD_ADFR ||\n"
+     "\t\t\t     display->panel->cur_mode->timing.h_skew == STANDARD_MFR) &&\n"
+     "\t\t\t    display->panel->cur_mode->priv_info &&\n"
+     "\t\t\t    display->panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count &&\n"
+     "\t\t\t    display->panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table[\n"
+     "\t\t\t\tdisplay->panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count - 1] <= 1)\n"
+     "\t\t\t\tprop_val = (prop_val & ~0x7FULL) | 1;\n"
+     "\t\t\tif (prop_val & OPLUS_ADFR_SA_MIN_FPS_MAGIC) {\n"
+     "\t\t\t\tif (display->panel->cur_mode->timing.refresh_rate == 144) {\n",
+     "op13 fork: pin ADFR min fps to 1 Hz in SA/SM modes"),
+    # 2) status_reset (panel power on / timing switch) sonrasında 1 yaz ve gönderilmek üzere işaretle
+    ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
+     "\t\tp_oplus_adfr_params->sa_min_fps = refresh_rate;\n"
+     "\t\tp_oplus_adfr_params->sa_min_fps_updated = false;\n",
+     "\t\t/* op13 fork: keep ADFR min fps at 1 Hz after status reset in SA/SM modes (opt/vendor_fix.py) */\n"
+     "\t\tif (panel->cur_mode->priv_info &&\n"
+     "\t\t    panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count &&\n"
+     "\t\t    panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table[\n"
+     "\t\t\tpanel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count - 1] <= 1) {\n"
+     "\t\t\tp_oplus_adfr_params->sa_min_fps = 1;\n"
+     "\t\t\tp_oplus_adfr_params->sa_min_fps_updated = true;\n"
+     "\t\t} else {\n"
+     "\t\t\tp_oplus_adfr_params->sa_min_fps = refresh_rate;\n"
+     "\t\t\tp_oplus_adfr_params->sa_min_fps_updated = false;\n"
+     "\t\t}\n",
+     "op13 fork: keep ADFR min fps at 1 Hz after status reset in SA/SM modes"),
 ]
 
 # ---- 按调用点限频：把一条日志调用语句包成 { if (每分钟最多 3 次) 原语句; }。只用 printk.h 自带的
