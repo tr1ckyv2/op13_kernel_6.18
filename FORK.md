@@ -12,7 +12,7 @@
 
 | 项目 | 内容 | 位置 |
 |:--|:--|:--|
-| KazeSU（LKM） | [KazeSU/KazeSU](https://github.com/KazeSU/KazeSU) 作为可加载模块：`out/kazesu-lkm/android17-6.18_kernelsu.ko`（KPM + stealth + KPROBES_HIDE + tracepoint hook，无 SUSFS），由 `opt/build_kazesu_lkm.sh` 在 GKI 编译后对着本内核构建；KernelSU 不再编进内核（`CONFIG_KSU` 不打开）。HMBird 管理器在 KazeSU 的 init.rc 片段里永久关闭（编译前用 `opt/ksu_rc.py` 打到 `src/KazeSU`） | `opt/build_kazesu_lkm.sh`、`opt/check_lkm.py`、`opt/ksu_rc.py`、`opt/kazesu_nosusfs.py`、`opt/gki.conf` |
+| KazeSU（LKM） | [KazeSU/KazeSU](https://github.com/KazeSU/KazeSU) 作为可加载模块：`out/kazesu-lkm/android17-6.18_kernelsu.ko`（KPM + stealth + KPROBES_HIDE + tracepoint hook，无 SUSFS），由 `opt/build_kazesu_lkm.sh` 在 GKI 编译后对着本内核构建；KernelSU 不再编进内核（`CONFIG_KSU` 不打开）。HMBird 管理器在 KazeSU 的 init.rc 片段里永久关闭（编译前用 `opt/ksu_rc.py` 打到 `src/KazeSU`） | `opt/build_kazesu_lkm.sh`、`opt/check_lkm.py`、`opt/ksu_rc.py`、`opt/kazesu_nosusfs.py`、`opt/kazesu_vfsns.py`、`opt/gki.conf` |
 | NoMount / SUSFS | 内核不内置 NoMount（构建期由 `opt/apply_inject.py` 去掉上游 fetch 的 `src/nomount`、prep 的 `fs/nomount` 接入和 config 的 `CONFIG_NOMOUNT`），也不构建/加载 SUSFS guard LKM；KazeSU 的 SUSFS extension 注册与 `susfs_extension.o` 由 `opt/kazesu_nosusfs.py` 在编译 kernelsu.ko 前删除，模块里没有 SUSFS 扩展/符号/字符串 | `opt/apply_inject.py`、`opt/kazesu_nosusfs.py`、`opt/gki.conf` |
 | ThinLTO | 保留（上游已去掉）；`MODVERSIONS` 随之关闭，gki_only 由 ABI 指纹护栏把关 | `opt/thinlto.py`、`opt/gki.conf` |
 | GKI 小改动 | Oryon 按 BBML2 no-abort 处理（实验）。page fault 等 I/O 后仍在 per-VMA 锁下重试（Barry Song v2 的 1、2、4、5）已合入上游，由上游 `tools/perf_tune.py` 施加（`OP13_PERF=1`） | `opt/common_fix.py` |
@@ -28,7 +28,7 @@
 ### KazeSU 模块（LKM）
 
 - `mode=full` / `gki_only` 在 Boot image 之后编出 `kernelsu.ko` 一个模块，放在 `out/kazesu-lkm/`，同时进 artifact（`dist/android17-6.18_*.ko`）和 runner 缓存目录 `k618-cache/out-latest/`、`k618-cache/out-runs/<run>-<sha>/`（`out-runs` 里另附 `kazesu-lkm.sha256`）。
-- 不构建 SUSFS guard LKM；`opt/kazesu_nosusfs.py` 在编译前删掉 `extension.c` 的 SUSFS 名称/handler/注册和 Kbuild 的 `susfs_extension.o`（先 `git checkout` 还原两个文件，编译后 workflow 再还原）。`kernelsu.ko` 里没有 SUSFS 符号或字符串，构建脚本会断言检查。
+- 不构建 SUSFS guard LKM；`opt/kazesu_nosusfs.py` 在编译前删掉 `extension.c` 的 SUSFS 名称/handler/注册和 Kbuild 的 `susfs_extension.o`（先 `git checkout` 还原两个文件，编译后 workflow 再还原）。`kernelsu.ko` 里没有 SUSFS 符号或字符串，构建脚本会断言检查。`opt/kazesu_vfsns.py` 另在构建前给 `kernel/core/init.c` 补上 6.18 GKI 的 `ANDROID_GKI_VFS_...` 命名空间导入（6.18 modpost 要求），编译后同样还原。
 - 内核侧只保留 KazeSU 需要的开关：`CONFIG_KPROBES=y`、`CONFIG_KALLSYMS=y`、`CONFIG_KALLSYMS_ALL=y`、`CONFIG_EXT4_FS=y`；`CONFIG_KSU` 不设，KernelSU 不编进内核。
 - `kernelsu.ko` 用 `CONFIG_KPM=y`、`CONFIG_KSU_STEALTH=y`（并通过 `KCFLAGS` 传 `-DCONFIG_KSU_STEALTH=1`）、`CONFIG_KSU_KPROBES_HIDE=y`、`CONFIG_KSU_TRACEPOINT_HOOK=y` 编译；KPM / stealth / KPROBES_HIDE 都在模块里。
 - 模块清空 `Module.symvers` 重跑 modpost（`__versions` 为空/不存在），由 ksuinit / `ksud insmod` 在加载时从 `/proc/kallsyms` 重定位符号；`opt/check_lkm.py` 会逐符号对照本次 `vmlinux` 核对。

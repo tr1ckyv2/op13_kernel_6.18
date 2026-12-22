@@ -30,8 +30,9 @@ mkdir -p "$OUT_DIR"
 
 # KERNEL_SU_RC 里加上 HMBird 管理器关闭（opt/ksu_rc.py；一加 13 的 ROM 没有其插件，6.18 上崩溃循环）。
 # src/KazeSU 跨 run 保留，先还原改动文件，上次的改动不能叠加：
-#   ksud_integration.c → ksu_rc.py；Kbuild/extension.c → kazesu_nosusfs.py（移除 SUSFS extension）
-git -C "$KAZE_REPO" checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c
+#   ksud_integration.c → ksu_rc.py；Kbuild/extension.c → kazesu_nosusfs.py（移除 SUSFS extension）；
+#   core/init.c → kazesu_vfsns.py（补 Android GKI VFS 命名空间导入，6.18 modpost 需要）
+git -C "$KAZE_REPO" checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c kernel/core/init.c
 if ! python3 -I "$ROOT/opt/ksu_rc.py" "$KAZE_REPO" > "$OUT_DIR/ksu_rc.log" 2>&1; then
     cat "$OUT_DIR/ksu_rc.log" || true
     fail "opt/ksu_rc.py failed"
@@ -42,6 +43,11 @@ if ! python3 -I "$ROOT/opt/kazesu_nosusfs.py" "$KAZE_REPO" > "$OUT_DIR/kazesu_no
     fail "opt/kazesu_nosusfs.py failed"
 fi
 cat "$OUT_DIR/kazesu_nosusfs.log"
+if ! python3 -I "$ROOT/opt/kazesu_vfsns.py" "$KAZE_REPO" > "$OUT_DIR/kazesu_vfsns.log" 2>&1; then
+    cat "$OUT_DIR/kazesu_vfsns.log" || true
+    fail "opt/kazesu_vfsns.py failed"
+fi
+cat "$OUT_DIR/kazesu_vfsns.log"
 
 # UAPI headers for KazeSU's preinit runner
 if [ ! -f "$O/usr/include/linux/unistd.h" ]; then

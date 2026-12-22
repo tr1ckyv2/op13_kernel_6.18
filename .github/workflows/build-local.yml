@@ -147,7 +147,7 @@ jobs:
             echo "clean_build=true：已清理 out/、dist/ 与 vendor-prep-cache（下次 full 重新生成）"
             git -C src/soc clean -fdq 2>/dev/null || true
             [ -d src/common/.git ] && { git -C src/common checkout -- .; git -C src/common clean -fdq; } || true
-            [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c 2>/dev/null || true
+            [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c kernel/core/init.c 2>/dev/null || true
           fi
 
           echo "=== 工具链 ==="
@@ -217,7 +217,7 @@ jobs:
           fi
           # 已有源码目录与 fetch.sh 锁定版本不符时删掉重拉（fetch.sh 只看目录在不在，不核对版本）
           bash opt/check_pins.sh
-          [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c 2>/dev/null || true
+          [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c kernel/core/init.c 2>/dev/null || true
           bash scripts/fetch.sh
 
           PATH="${LLVM_BIN:-/usr/lib/llvm-22/bin}:$PATH" LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib/llvm-22/lib}" \
@@ -447,7 +447,7 @@ jobs:
         run: |
           git checkout -- scripts/ tools/
           git diff --stat -- scripts/ tools/
-          [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c 2>/dev/null || true
+          [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c kernel/core/init.c 2>/dev/null || true
 
       - name: Collect
         id: collect
