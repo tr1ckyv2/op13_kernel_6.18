@@ -1,0 +1,70 @@
+name: Build YukiZygisk LKM for this kernel
+
+# YukiZygisk LKM'sini bu fork'un çekirdek ağacına (6.18.68-oneplus13-4k-aosp17,
+# CONFIG_MODVERSIONS=n) karşı derler; DDK'nın genel GKI modülü yerine
+# cihazdaki kernel ile aynı vermagic/sembolleri kullanır.
+# Önkoşul: self-hosted runner çalışma alanında son bir mode=full derlemesinden
+# kalan src/common ve out/gki ağacı bulunmalıdır.
+on:
+  workflow_dispatch: {}
+
+concurrency:
+  group: kbuild-yukizygisk
+  cancel-in-progress: false
+
+jobs:
+  build-yukizygisk:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 60
+    env:
+      JOBS: '6'
+      K618_CACHE: ${{ github.workspace }}/../k618-cache
+      CCACHE_DIR: ${{ github.workspace }}/../k618-cache/ccache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Runner dependencies (LLVM 22 / pahole / bindgen / Rust)
+        run: bash opt/setup_runner.sh
+
+      - name: Checkout YukiZygisk
+        uses: actions/checkout@v5
+        with:
+          repository: Rouyashiki/YukiZygisk
+          ref: 7d1f6beca109895f43a59ab19c759b46f09268a1
+          path: src/yukizygisk
+          fetch-depth: 0
+
+      - name: Prepare Viola official build context
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/yukizygisk-release.zip \
+            "https://github.com/Rouyashiki/YukiZygisk/releases/download/ci-50994271818/YukiZygisk-v0.7.0-10238-all-kmi-arm64-v8a.zip"
+          unzip -p /tmp/yukizygisk-release.zip bin/viola > /tmp/yukizygisk-viola
+          chmod +x /tmp/yukizygisk-viola
+          rm -rf /tmp/yukizygisk-pydeps
+          python3 -m pip install --quiet --target /tmp/yukizygisk-pydeps \
+            -r src/yukizygisk/tools/requirements-viola.txt
+          export PYTHONPATH=/tmp/yukizygisk-pydeps
+          python3 src/yukizygisk/tools/viola.py prepare \
+            --out src/yukizygisk/build/viola --profile official \
+            --release-id a755f5f563551f50b26de24067d1f98f05b3f5d42563b3c2c937bfedc8b4facf \
+            --version-code 10238 \
+            --source-revision 7d1f6beca109895f43a59ab19c759b46f09268a1 \
+            --build-config 'api=31;ndk=30.0.16248370;strip=1;ddk=20261202'
+          python3 src/yukizygisk/tools/viola.py loader \
+            --context src/yukizygisk/build/viola --image /tmp/yukizygisk-viola
+
+      - name: Build YukiZygisk LKM
+        run: bash opt/build_yukizygisk_lkm.sh src/yukizygisk
+
+      - name: Upload YukiZygisk LKM
+        uses: actions/upload-artifact@v4
+        with:
+          name: yukizygisk-lkm
+          if-no-files-found: error
+          path: |
+            out/yukizygisk-lkm/android17-6.18-kg6_yukizygisk.ko
+            out/yukizygisk-lkm/android17-6.18-kg6.revision
+            out/yukizygisk-lkm/build.log
