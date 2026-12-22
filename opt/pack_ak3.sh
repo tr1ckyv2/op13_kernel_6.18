@@ -20,7 +20,7 @@ UNPACK=$ROOT/src/mkbootimg/unpack_bootimg.py
 [ -f "$UNPACK" ] || { echo "pack_ak3: 缺少 $UNPACK" >&2; exit 1; }
 
 REL=$(cat out/gki/include/config/kernel.release 2>/dev/null || true)
-[ -n "$REL" ] || REL="6.18-oneplus13-4k-aosp17"
+[ -n "$REL" ] || REL="6.18-oneplus13-4k-porno17"
 
 # ---- 锁定上游 osm0sis/AnyKernel3 缓存（脚本 master + 纯 64 位 arm64-tools）----
 # SM8750 (Oryon) 不支持 32 位 ARM EL0，master 分支自带的 32 位 tools/* 会报 Exec format error；

@@ -25,9 +25,9 @@ on:
         type: boolean
         default: false
       kernel_suffix:
-        description: 'Kernel suffix (default oneplus13-4k-aosp17; also used in the Artifact name and uname -r LOCALVERSION; changing it requires mode=full)'
+        description: 'Kernel suffix (default oneplus13-4k-porno17; also used in the Artifact name and uname -r LOCALVERSION; changing it requires mode=full)'
         type: string
-        default: 'oneplus13-4k-aosp17'
+        default: 'oneplus13-4k-porno17'
       pins:
         description: 'External sources: follow = track the latest commits from opt/pins.conf (KazeSU, ACK LTS, reference port, etc.); upstream = use the pinned commits in upstream scripts/fetch.sh'
         type: choice
@@ -87,7 +87,7 @@ jobs:
       OP13_LOGGER: ${{ inputs.daily_mode && '0' || '1' }}
       # ThinLTO 后端并发上限（opt/thinlto.py；上游已去掉 ThinLTO，本 fork 保留），与 -j6 对齐
       OP13_LTO_JOBS: '6'
-      KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
+      KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-porno17' }}
       # memcomp（opt/memcomp）：opt/apply.sh 打补丁、并入 opt/memcomp/gki.conf 与 opt/memcomp/mods-drop.txt
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
       # 插桩 PGO（opt/pgo.py，tools/config_gki.sh 注入开关）：gen 收集、use 反馈
@@ -130,7 +130,7 @@ jobs:
             echo "::error::非法 kernel_suffix: $RAW_KERNEL_SUFFIX（需匹配 ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$）"
             exit 1
           fi
-          echo "kernel_suffix=${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
+          echo "kernel_suffix=${KERNEL_SUFFIX:-oneplus13-4k-porno17}"
           # 上游 scripts/ tools/ 一律先还原（上一次 opt/apply.sh 的注入不得残留）；旧 NoMount 源码不再需要
           git checkout -- scripts/ tools/ 2>/dev/null || true
           rm -rf src/nomount
@@ -456,7 +456,7 @@ jobs:
         run: |
           # artifact 名取实际构建出的 kernel.release（随 src/common 版本与 kernel_suffix 变化）
           REL=$(cat out/gki/include/config/kernel.release 2>/dev/null || true)
-          printf '%s' "$REL" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$' || REL="6.18-unknown-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
+          printf '%s' "$REL" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$' || REL="6.18-unknown-${KERNEL_SUFFIX:-oneplus13-4k-porno17}"
           echo "rel=$REL" >> "$GITHUB_OUTPUT"
           ccache -s || true
           # dist/ 每次从空开始：否则复制失败（|| true）时上一次的镜像会留在 artifact 里
@@ -556,7 +556,7 @@ jobs:
             echo "src/common HEAD: $(git -C src/common rev-parse --short HEAD 2>/dev/null || echo unknown)"
             echo "mode: ${{ steps.mode.outputs.mode }}（输入 ${{ inputs.mode }}）  daily_mode: ${{ inputs.daily_mode }}"
             echo "memcomp: ${{ inputs.memcomp && 'on（代替 zram，opt/memcomp）' || 'off' }}"
-            echo "kernel_suffix: ${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
+            echo "kernel_suffix: ${KERNEL_SUFFIX:-oneplus13-4k-porno17}"
             echo '### KazeSU LKM'
             echo "安装：KazeSU 管理器选 Use local LKM file 指定 android17-6.18_kernelsu.ko（本地 LKM 无需选 KMI）"
             for f in out/kazesu-lkm/android17-6.18_kernelsu.ko; do
