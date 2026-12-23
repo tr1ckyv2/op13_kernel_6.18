@@ -32,7 +32,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: tr1ckyv2/kasumi-next
-          ref: 05caaa0fe5fd967d77a5249b8eb55c319a73224c
+          ref: f943c7a554b1bdcc7b9bb8ff64ba5bdc17997330
           path: src/kasumi-next
           fetch-depth: 0
 
