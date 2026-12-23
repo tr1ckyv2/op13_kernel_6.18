@@ -331,13 +331,13 @@ edit("include/asm-generic/vmlinux.lds.h",
 
 # Rust Binder: 非阻塞 read 的 EAGAIN 不是错误，不要 pr_warn_ratelimited（JlANBA 0004，日志降噪）
 edit("drivers/android/binder/thread.rs",
-     "\t\t\tif ret.is_err() && ret != Err(EINTR) {\n"
-     "\t\t\t\tpr_warn_ratelimited!(\n"
-     "\t\t\t\t\t\"Read failure {:?} in pid:{}\\n\",\n",
-     "\t\t\t// op13 fork: EAGAIN is no error (opt/common_fix.py)\n"
-     "\t\t\tif ret.is_err() && ret != Err(EINTR) && ret != Err(EAGAIN) {\n"
-     "\t\t\t\tpr_warn_ratelimited!(\n"
-     "\t\t\t\t\t\"Read failure {:?} in pid:{}\\n\",\n")
+     "            if ret.is_err() && ret != Err(EINTR) {\n"
+     "                pr_warn_ratelimited!(\n"
+     "                    \"Read failure {:?} in pid:{}\\n\",\n",
+     "            // op13 fork: EAGAIN is no error (opt/common_fix.py)\n"
+     "            if ret.is_err() && ret != Err(EINTR) && ret != Err(EAGAIN) {\n"
+     "                pr_warn_ratelimited!(\n"
+     "                    \"Read failure {:?} in pid:{}\\n\",\n")
 
 # binder_debug 宏短路，避免无谓的 varargs 函数调用
 edit("drivers/android/binder.c",

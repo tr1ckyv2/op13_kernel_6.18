@@ -717,12 +717,22 @@ def patch_build_soc():
     """Patch the fresh SoC checkout and catch a silently dropped bwmon module."""
     rel = "scripts/build_soc.sh"
     s = read(rel)
-    anchor = 'python3 -I "$ROOT/scripts/soc_fix.py" "$S" "$C"\n'
+    soc_anchor = 'python3 -I "$ROOT/scripts/soc_fix.py" "$S" "$C"\n'
     patch = 'git -C "$S" apply "$ROOT/opt/bwmon-power.patch"\n'
     if patch not in s:
-        if s.count(anchor) != 1:
+        if s.count(soc_anchor) != 1:
             raise SystemExit("[opt] build_soc.sh: soc_fix.py anchor count != 1")
-        s = s.replace(anchor, anchor + patch, 1)
+        s = s.replace(soc_anchor, soc_anchor + patch, 1)
+    # qcom-hv-haptics 日志降噪（JlANBA 9dcbdbb，opt/vendor_fix.py）
+    if "--only qcom-hv-haptics" not in s:
+        if s.count(soc_anchor) != 1:
+            raise SystemExit("[opt] build_soc.sh: soc_fix.py anchor count != 1")
+        add = ('# op13 fork: qcom-hv-haptics 日志降噪（opt/vendor_fix.py）\n'
+               'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only qcom-hv-haptics "$S"\n'
+               'grep -q "op13 fork: haptics dev_dbg" "$S/drivers/input/misc/qcom-hv-haptics.c" \\\n'
+               '\t|| { echo "build_soc: opt haptics 修复未生效"; exit 1; }\n')
+        s = s.replace(soc_anchor, soc_anchor + add, 1)
+        print("[opt] build_soc.sh: 注入 opt/vendor_fix.py（qcom-hv-haptics）")
     anchor = 'exit $rc\n'
     check = '''if [ "$rc" -eq 0 ] && [ -z "$(find "$S" -name bwmon.ko -size +0c -print -quit)" ]; then
     echo "build_soc: bwmon.ko missing, check $LOG and $DROP" >&2
@@ -733,16 +743,6 @@ fi
         if s.count(anchor) != 1:
             raise SystemExit("[opt] build_soc.sh: final exit anchor count != 1")
         s = s.replace(anchor, check + anchor, 1)
-    # qcom-hv-haptics 日志降噪（JlANBA 9dcbdbb，opt/vendor_fix.py）
-    if "--only qcom-hv-haptics" not in s:
-        if s.count(anchor) != 1:
-            raise SystemExit("[opt] build_soc.sh: soc_fix.py anchor count != 1")
-        add = ('# op13 fork: qcom-hv-haptics 日志降噪（opt/vendor_fix.py）\n'
-               'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only qcom-hv-haptics "$S"\n'
-               'grep -q "op13 fork: haptics dev_dbg" "$S/drivers/input/misc/qcom-hv-haptics.c" \\\n'
-               '\t|| { echo "build_soc: opt haptics 修复未生效"; exit 1; }\n')
-        s = s.replace(anchor, anchor + add, 1)
-        print("[opt] build_soc.sh: 注入 opt/vendor_fix.py（qcom-hv-haptics）")
     write(rel, s)
 
 
