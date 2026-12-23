@@ -1,0 +1,71 @@
+diff --git a/src/features/kasumi_fake_mountinfo.c b/src/features/kasumi_fake_mountinfo.c
+index 6d99ee6..c65b068 100644
+--- a/src/features/kasumi_fake_mountinfo.c
++++ b/src/features/kasumi_fake_mountinfo.c
+@@ -82,6 +82,21 @@ static bool kasumi_mi_private_path(const char *data, size_t len)
+ 	return kasumi_mi_field_matches(data, len, "/adb", true) ||
+ 	       kasumi_mi_field_matches(data, len, "/data/adb", true);
+ }
++
++static bool kasumi_mi_isolated_diff_path(const char *data, size_t len)
++{
++	static const char *const paths[] = {
++		"/data/data", "/data/misc/profiles/cur",
++		"/data/misc/profiles/ref", "/data/user", "/data/user_de",
++		"/storage", "/storage/emulated",
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(paths); i++)
++		if (kasumi_mi_field_matches(data, len, paths[i], false))
++			return true;
++	return false;
++}
+ #endif
+ 
+ static int kasumi_mi_module_line(const char *line, size_t len, bool *hidden)
+@@ -120,6 +135,7 @@ static int kasumi_mi_module_line(const char *line, size_t len, bool *hidden)
+ 	    kasumi_mi_private_path(values[1], sizes[1]) ||
+ 	    kasumi_mi_private_path(values[2], sizes[2]) ||
+ 	    kasumi_mi_private_path(values[4], sizes[4]) ||
++	    kasumi_mi_isolated_diff_path(values[2], sizes[2]) ||
+ 	    kasumi_mi_field_matches(values[4], sizes[4], "KSU", false) ||
+ 	    kasumi_mi_field_matches(values[4], sizes[4], "magisk", false) ||
+ 	    kasumi_mi_field_matches(values[4], sizes[4], "APatch", false);
+diff --git a/src/hooks/kasumi_proc_seq.c b/src/hooks/kasumi_proc_seq.c
+index f9cc79f..cd391c8 100644
+--- a/src/hooks/kasumi_proc_seq.c
++++ b/src/hooks/kasumi_proc_seq.c
+@@ -12,6 +12,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ #include <linux/uio.h>
+ #include <linux/vmalloc.h>
+ #include <linux/wait.h>
+@@ -533,6 +534,14 @@ overflow:
+ 	return 0;
+ }
+ 
++static bool kasumi_seq_is_app_zygote(void)
++{
++	const char *comm = current->comm;
++	size_t len = strlen(comm);
++
++	return len >= 7 && !strcmp(comm + len - 7, "_zygote");
++}
++
+ static int kasumi_seq_begin(struct kasumi_seq_state *state, unsigned int *attempt)
+ {
+ 	struct kasumi_maps_snapshot *snapshot = NULL;
+@@ -556,7 +565,8 @@ static int kasumi_seq_begin(struct kasumi_seq_state *state, unsigned int *attemp
+ 		features = kasumi_config_features();
+ 		scope = enabled ? kasumi_policy_current_scope() : KASUMI_POLICY_SCOPE_NONE;
+ 		mount_hide = enabled && scope == KASUMI_POLICY_SCOPE_SPOOF &&
+-			(features & KSM_FEATURE_MOUNT_HIDE) && kasumi_mount_projection_available();
++			(features & KSM_FEATURE_MOUNT_HIDE) && kasumi_mount_projection_available() &&
++			!kasumi_seq_is_app_zygote();
+ 		normalize_groups = state->kind == KASUMI_SEQ_MOUNTINFO &&
+ 			!READ_ONCE(kasumi_seq_stopping) && kasumi_mount_groups_active();
+ 		fdinfo_projection = state->kind == KASUMI_SEQ_FDINFO && enabled &&
