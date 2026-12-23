@@ -1,5 +1,5 @@
 diff --git a/src/features/kasumi_mount_stat.c b/src/features/kasumi_mount_stat.c
-index 1838246..1f2eacb 100644
+index 1838246..9ab5be6 100644
 --- a/src/features/kasumi_mount_stat.c
 +++ b/src/features/kasumi_mount_stat.c
 @@ -27,6 +27,10 @@ static atomic_t kasumi_mount_stat_active = ATOMIC_INIT(0);
@@ -29,11 +29,20 @@ index 1838246..1f2eacb 100644
  static int (*kasumi_mount_stat_original)(kasumi_mount_stat_path, int,
  					struct kstat *, u32);
  #else
-@@ -152,28 +163,120 @@ static int kasumi_mount_stat_project(struct kstat *stat)
- 	return 0;
+@@ -108,6 +119,7 @@ static bool kasumi_mount_stat_alias_root(const struct kasumi_mount_record *recor
+ 	return root;
  }
  
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+ static int kasumi_mount_stat_project(struct kstat *stat)
+ {
+ 	const struct kasumi_mount_record *record, *alias;
+@@ -151,29 +163,122 @@ static int kasumi_mount_stat_project(struct kstat *stat)
+ 	kasumi_mount_view_put(view);
+ 	return 0;
+ }
++#endif
++
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 +static int kasumi_mount_stat_project_statx(struct statx __user *buffer)
 +{
@@ -94,7 +103,8 @@ index 1838246..1f2eacb 100644
 +{
 +	struct kasumi_mount_stat_guard guard;
 +	int ret;
-+
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 +	kasumi_mount_stat_enter(&guard);
 +	ret = kasumi_mount_stat_original(dfd, filename, flags, mask, buffer);
 +	if (!ret && !READ_ONCE(kasumi_mount_stat_stopping) &&
@@ -156,7 +166,7 @@ index 1838246..1f2eacb 100644
  
  static int kasumi_mount_stat_pre(struct kprobe *probe, struct pt_regs *regs)
  {
-@@ -182,7 +285,14 @@ static int kasumi_mount_stat_pre(struct kprobe *probe, struct pt_regs *regs)
+@@ -182,7 +287,14 @@ static int kasumi_mount_stat_pre(struct kprobe *probe, struct pt_regs *regs)
  	    kasumi_vfs_internal_current())
  		return 0;
  	atomic_inc(&kasumi_mount_stat_active);
@@ -171,7 +181,7 @@ index 1838246..1f2eacb 100644
  	return 1;
  #else
  	return 0;
-@@ -207,6 +317,12 @@ KASUMI_NOCFI void kasumi_mount_stat_stop(void)
+@@ -207,6 +319,12 @@ KASUMI_NOCFI void kasumi_mount_stat_stop(void)
  		unregister_kprobe(&kasumi_mount_stat_probe);
  		kasumi_mount_stat_registered = false;
  	}
@@ -184,7 +194,7 @@ index 1838246..1f2eacb 100644
  	wait_event(kasumi_mount_stat_wait, !atomic_read(&kasumi_mount_stat_active));
  	if (kasumi_mount_stat_tasks_barrier)
  		kasumi_mount_stat_tasks_barrier();
-@@ -214,7 +330,9 @@ KASUMI_NOCFI void kasumi_mount_stat_stop(void)
+@@ -214,7 +332,9 @@ KASUMI_NOCFI void kasumi_mount_stat_stop(void)
  
  int kasumi_mount_stat_init(void)
  {
@@ -195,7 +205,7 @@ index 1838246..1f2eacb 100644
  	const char *symbol = "vfs_statx_path";
  #else
  	const char *symbol = "vfs_statx";
-@@ -227,9 +345,37 @@ int kasumi_mount_stat_init(void)
+@@ -227,9 +347,37 @@ int kasumi_mount_stat_init(void)
  	return -EOPNOTSUPP;
  #endif
  	kasumi_mount_stat_namespace_lock = (void *)kasumi_lookup_name_quiet("namespace_sem");
@@ -234,7 +244,7 @@ index 1838246..1f2eacb 100644
  	if (!kasumi_mount_stat_namespace_lock || !kasumi_mount_stat_original ||
  	    !kasumi_mount_stat_tasks_barrier)
  		return -EOPNOTSUPP;
-@@ -239,6 +385,7 @@ int kasumi_mount_stat_init(void)
+@@ -239,6 +387,7 @@ int kasumi_mount_stat_init(void)
  	if (ret)
  		return ret;
  	kasumi_mount_stat_registered = true;
