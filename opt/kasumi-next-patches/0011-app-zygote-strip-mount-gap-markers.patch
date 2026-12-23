@@ -1,51 +1,29 @@
 --- a/src/features/kasumi_mount_view.c	2026-12-22 17:10:02.754277700 +0300
-+++ b/src/features/kasumi_mount_view.c	2026-12-23 23:43:54.233372400 +0300
-@@ -318,6 +318,26 @@
++++ b/src/features/kasumi_mount_view.c	2026-12-23 23:49:52.509415000 +0300
+@@ -318,6 +318,20 @@
  }
  
  const struct kasumi_mount_record *
 +kasumi_mount_view_next_record(const struct kasumi_mount_view *view,
 +			      const struct kasumi_mount_record *record)
 +{
-+	const struct kasumi_mount_record *next = NULL;
-+	u32 i, next_order = U32_MAX;
++	u32 index;
 +
-+	if (!view || !record || !view->records)
++	if (!view || !record || !view->records || !view->count)
 +		return NULL;
-+	for (i = 0; i < view->count; i++) {
-+		const struct kasumi_mount_record *cursor = &view->records[i];
-+
-+		if (cursor->order > record->order && cursor->order < next_order) {
-+			next_order = cursor->order;
-+			next = cursor;
-+		}
-+	}
-+	return next;
++	index = record - view->records;
++	if (index >= view->count || &view->records[index] != record)
++		return NULL;
++	return index + 1 < view->count ? &view->records[index + 1] : NULL;
 +}
 +
 +const struct kasumi_mount_record *
  kasumi_mount_view_representative(const struct kasumi_mount_view *view,
  				const struct kasumi_mount_record *record)
  {
-@@ -415,6 +435,7 @@
- 			break;
- 		}
- 		entry = &view->records[view->count++];
-+		entry->order = view->count - 1;
- 		entry->mount = &mount->mnt;
- 		entry->root_sequence = root_sequence;
- 		entry->mountpoint_sequence = mountpoint_sequence;
 --- a/src/features/kasumi_mount_view.h	2026-12-22 17:10:02.754277700 +0300
-+++ b/src/features/kasumi_mount_view.h	2026-12-23 23:43:53.279176600 +0300
-@@ -27,6 +27,7 @@
- 	u64 unique_id;
- 	u64 parent_id;
- 	u64 parent_unique_id;
-+	u32 order;
- 	u32 alias_index;
- 	unsigned int root_sequence;
- 	unsigned int mountpoint_sequence;
-@@ -51,6 +52,9 @@
++++ b/src/features/kasumi_mount_view.h	2026-12-23 23:49:51.386467900 +0300
+@@ -51,6 +51,9 @@
  const struct kasumi_mount_record *
  kasumi_mount_view_find(const struct kasumi_mount_view *view, u64 id, bool unique);
  const struct kasumi_mount_record *
