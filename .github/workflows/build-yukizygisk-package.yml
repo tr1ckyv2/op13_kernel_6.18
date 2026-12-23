@@ -18,7 +18,7 @@ concurrency:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   VIOLA_NDK_VERSION: "30.0.16248370"
-  YUKI_REF: "7d1f6beca109895f43a59ab19c759b46f09268a1"
+  YUKI_REF: "bc3c142a93e4c9df0db75726c1ffe955e6d888c6"
 
 jobs:
   prepare-dev:
