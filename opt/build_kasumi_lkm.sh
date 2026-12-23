@@ -29,6 +29,15 @@ mkdir -p "$BUILD_DIR" "$OUT_DIR"
 cp -a "$KASUMI_SRC/." "$BUILD_DIR/"
 rm -rf "$BUILD_DIR/.git" "$BUILD_DIR/.claude"
 
+# Yerel Kasumi Next yamaları (upstream kaynağı değişmeden, kopyaya uygulanır).
+for patch_file in "$ROOT"/opt/kasumi-next-patches/*.patch; do
+    [ -e "$patch_file" ] || continue
+    if ! (cd "$BUILD_DIR" && patch -p1 --forward --batch < "$patch_file") >> "$BUILD_DIR/.patches.log" 2>&1; then
+        cat "$BUILD_DIR/.patches.log"
+        fail "Kasumi Next yaması uygulanamadı: $(basename "$patch_file")"
+    fi
+done
+
 if git -C "$KASUMI_SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     revision=$(git -C "$KASUMI_SRC" rev-parse HEAD)
     version="0.1.$(( $(git -C "$KASUMI_SRC" rev-list --count HEAD) + 200 ))"

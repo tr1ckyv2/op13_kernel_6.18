@@ -1,0 +1,36 @@
+diff --git a/src/core/kasumi_sop_shadow.c b/src/core/kasumi_sop_shadow.c
+index 93f38ac..b8e7b81 100644
+--- a/src/core/kasumi_sop_shadow.c
++++ b/src/core/kasumi_sop_shadow.c
+@@ -458,6 +458,8 @@ struct kasumi_sop_allocator_search {
+ 	const struct kasumi_symbol_ops *ops;
+ 	unsigned long sizes[KASUMI_SOP_EVICT];
+ 	unsigned long address;
++	unsigned long fallback;
++	bool fallback_ambiguous;
+ 	bool ambiguous;
+ };
+ 
+@@ -480,6 +482,13 @@ static int kasumi_sop_collect_allocator(void *data, const char *name,
+ 	if (strcmp(name, "alloc_inode") ||
+ 	    !kasumi_core_symbol_size(search->ops, address, name))
+ 		return 0;
++	/* An optimizer may inline the public alloc_inode() into every VFS
++	 * caller while keeping the out-of-line symbol for filesystem modules.
++	 * Remember a unique candidate so the caller check can fall back to it. */
++	if (!search->fallback)
++		search->fallback = address;
++	else if (search->fallback != address)
++		search->fallback_ambiguous = true;
+ 	/* IncFS's allocator is reached through s_op, never by a VFS direct
+ 	 * call. */
+ 	for (i = 0; i < ARRAY_SIZE(search->sizes); ++i) {
+@@ -555,6 +564,8 @@ static KASUMI_NOCFI bool kasumi_sop_reader_targets_prepare(void)
+ 	if (!symbols.addresses[KASUMI_SOP_EVICT] &&
+ 	    !kasumi_sop_dispose_validate(&ops, &symbols))
+ 		return false;
++	if (!allocator.address && !allocator.fallback_ambiguous)
++		allocator.address = allocator.fallback;
+ 	if (!allocator.address || allocator.ambiguous) {
+ 		pr_err("kasumi: no unique VFS allocator target\n");
+ 		return false;
