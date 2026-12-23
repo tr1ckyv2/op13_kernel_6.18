@@ -1,0 +1,147 @@
+diff --git a/src/hooks/kasumi_proc_query.h b/src/hooks/kasumi_proc_query.h
+index 224a5bb..b0733ae 100644
+--- a/src/hooks/kasumi_proc_query.h
++++ b/src/hooks/kasumi_proc_query.h
+@@ -4,6 +4,7 @@
+ #ifdef PROCMAP_QUERY
+ #include <linux/buildid.h>
+ #include <linux/hugetlb.h>
++#include <linux/mmap_lock.h>
+ #include <linux/mm.h>
+ #include <linux/uaccess.h>
+ 
+@@ -39,6 +40,106 @@ static int kasumi_query_lock_mm(struct mm_struct *mm)
+ }
+ #endif
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++static struct vm_area_struct *(*kasumi_query_find_vma)(struct mm_struct *,
++						       unsigned long);
++static struct anon_vma_name *(*kasumi_query_anon_vma_name)(
++	struct vm_area_struct *);
++static const char *(*kasumi_query_arch_vma_name)(struct vm_area_struct *);
++
++static void kasumi_query_get_vma_name(struct vm_area_struct *vma,
++				      const struct path **path,
++				      const char **name,
++				      const char **name_fmt)
++{
++	struct anon_vma_name *anon_name = NULL;
++
++	if (vma->vm_mm && kasumi_query_anon_vma_name)
++		anon_name = kasumi_query_anon_vma_name(vma);
++	*name = NULL;
++	*path = NULL;
++	*name_fmt = NULL;
++	if (vma->vm_file) {
++		if (anon_name) {
++			*name_fmt = "[anon_shmem:%s]";
++			*name = anon_name->name;
++		} else {
++			*path = file_user_path(vma->vm_file);
++		}
++		return;
++	}
++	if (vma->vm_ops && vma->vm_ops->name) {
++		*name = vma->vm_ops->name(vma);
++		if (*name)
++			return;
++	}
++	if (kasumi_query_arch_vma_name)
++		*name = kasumi_query_arch_vma_name(vma);
++	if (*name)
++		return;
++	if (!vma->vm_mm) {
++		*name = "[vdso]";
++		return;
++	}
++	if (vma_is_initial_heap(vma)) {
++		*name = "[heap]";
++		return;
++	}
++	if (vma_is_initial_stack(vma)) {
++		*name = "[stack]";
++		return;
++	}
++	if (anon_name) {
++		*name_fmt = "[anon:%s]";
++		*name = anon_name->name;
++	}
++}
++
++static struct vm_area_struct *
++kasumi_query_matching_vma(struct proc_maps_locking_ctx *lock_ctx,
++			  unsigned long addr, u32 flags)
++{
++	struct vm_area_struct *vma;
++
++#ifdef CONFIG_PER_VMA_LOCK
++	if (!lock_ctx->mmap_locked) {
++		mmap_read_lock(lock_ctx->mm);
++		lock_ctx->mmap_locked = true;
++	}
++#endif
++next_vma:
++	vma = kasumi_query_find_vma(lock_ctx->mm, addr);
++	if (IS_ERR(vma))
++		return vma;
++	if (!vma)
++		return ERR_PTR(-ENOENT);
++	if ((flags & PROCMAP_QUERY_FILE_BACKED_VMA) && !vma->vm_file)
++		goto skip_vma;
++	if (flags & KASUMI_QUERY_VMA_FLAGS) {
++		u32 perm = 0;
++
++		if (flags & PROCMAP_QUERY_VMA_READABLE)
++			perm |= VM_READ;
++		if (flags & PROCMAP_QUERY_VMA_WRITABLE)
++			perm |= VM_WRITE;
++		if (flags & PROCMAP_QUERY_VMA_EXECUTABLE)
++			perm |= VM_EXEC;
++		if (flags & PROCMAP_QUERY_VMA_SHARED)
++			perm |= VM_MAYSHARE;
++		if ((vma->vm_flags & perm) != perm)
++			goto skip_vma;
++	}
++	if ((flags & PROCMAP_QUERY_COVERING_OR_NEXT_VMA) ||
++	    vma->vm_start <= addr)
++		return vma;
++skip_vma:
++	addr = vma->vm_end;
++	if (flags & PROCMAP_QUERY_COVERING_OR_NEXT_VMA)
++		goto next_vma;
++	return ERR_PTR(-ENOENT);
++}
++#endif
++
+ static KASUMI_NOCFI int
+ kasumi_query_execute(struct file *file, void __user *argument,
+ 		    const struct kasumi_maps_snapshot *snapshot)
+@@ -281,6 +382,27 @@ static int kasumi_query_resolve(void)
+ 		(void *)kasumi_lookup_callable_quiet("query_matching_vma");
+ 	kasumi_query_unlock =
+ 		(void *)kasumi_lookup_callable_quiet("query_vma_teardown");
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++	if (!kasumi_query_name || !kasumi_query_match) {
++		if (!kasumi_query_find_vma) {
++			kasumi_query_find_vma = (void *)kasumi_lookup_callable_quiet(
++				"find_vma");
++			if (!kasumi_query_find_vma)
++				return -EOPNOTSUPP;
++		}
++		if (!kasumi_query_name) {
++			kasumi_query_anon_vma_name =
++				(void *)kasumi_lookup_callable_quiet(
++					"anon_vma_name");
++			kasumi_query_arch_vma_name =
++				(void *)kasumi_lookup_callable_quiet(
++					"arch_vma_name");
++			kasumi_query_name = kasumi_query_get_vma_name;
++		}
++		if (!kasumi_query_match)
++			kasumi_query_match = kasumi_query_matching_vma;
++	}
++#endif
+ #if !defined(KASUMI_QUERY_LOCK_CTX) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+ 	kasumi_query_lock =
+ 		(void *)kasumi_lookup_callable_quiet("query_vma_setup");

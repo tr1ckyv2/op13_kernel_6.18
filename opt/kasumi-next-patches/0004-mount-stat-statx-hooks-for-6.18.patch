@@ -1,0 +1,244 @@
+diff --git a/src/features/kasumi_mount_stat.c b/src/features/kasumi_mount_stat.c
+index 1838246..1f2eacb 100644
+--- a/src/features/kasumi_mount_stat.c
++++ b/src/features/kasumi_mount_stat.c
+@@ -27,6 +27,10 @@ static atomic_t kasumi_mount_stat_active = ATOMIC_INIT(0);
+ static bool kasumi_mount_stat_stopping = true;
+ static bool kasumi_mount_stat_registered;
+ static struct kprobe kasumi_mount_stat_probe;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++static bool kasumi_mount_stat_fd_registered;
++static struct kprobe kasumi_mount_stat_fd_probe;
++#endif
+ static struct rw_semaphore *kasumi_mount_stat_namespace_lock;
+ static void (*kasumi_mount_stat_tasks_barrier)(void);
+ 
+@@ -40,7 +44,14 @@ typedef struct filename *kasumi_mount_stat_filename;
+ typedef const char __user *kasumi_mount_stat_filename;
+ #endif
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++static int (*kasumi_mount_stat_original)(int, struct filename *,
++					unsigned int, unsigned int,
++					struct statx __user *);
++static int (*kasumi_mount_stat_fd_original)(int, unsigned int,
++					   unsigned int,
++					   struct statx __user *);
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ static int (*kasumi_mount_stat_original)(kasumi_mount_stat_path, int,
+ 					struct kstat *, u32);
+ #else
+@@ -152,28 +163,120 @@ static int kasumi_mount_stat_project(struct kstat *stat)
+ 	return 0;
+ }
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++static int kasumi_mount_stat_project_statx(struct statx __user *buffer)
++{
++	const struct kasumi_mount_record *record, *alias;
++	struct kasumi_mount_view *view = NULL;
++	struct statx stx;
++	unsigned int attempt;
++	bool unique = false;
++	bool changed = false;
++	int ret = 0;
++
++	if (copy_from_user(&stx, buffer, sizeof(stx)))
++		return -EFAULT;
++#ifdef STATX_MNT_ID_UNIQUE
++	unique = (stx.stx_mask & STATX_MNT_ID_UNIQUE) != 0;
++#endif
++	if (!unique && !(stx.stx_mask & STATX_MNT_ID))
++		return 0;
++	for (attempt = 0; attempt < KASUMI_MOUNT_VIEW_ATTEMPTS; attempt++) {
++		if (fatal_signal_pending(current))
++			return -EINTR;
++		ret = kasumi_mount_view_get_current(&view);
++		if (ret && ret != -EAGAIN)
++			return ret;
++		if (!ret) {
++			down_read(kasumi_mount_stat_namespace_lock);
++			if (kasumi_mount_view_current(view))
++				break;
++			up_read(kasumi_mount_stat_namespace_lock);
++			kasumi_mount_view_put(view);
++			view = NULL;
++		}
++		cond_resched();
++	}
++	if (!view)
++		return -EAGAIN;
++	record = kasumi_mount_view_find(view, stx.stx_mnt_id, unique);
++	alias = kasumi_mount_view_representative(view, record);
++	if (record && alias && record != alias) {
++		stx.stx_mnt_id = unique ? alias->unique_id : alias->id;
++		if ((stx.stx_attributes & STATX_ATTR_MOUNT_ROOT) &&
++		    !kasumi_mount_stat_alias_root(record, alias))
++			stx.stx_attributes &= ~STATX_ATTR_MOUNT_ROOT;
++		changed = true;
++	}
++	up_read(kasumi_mount_stat_namespace_lock);
++	kasumi_mount_view_put(view);
++	if (changed && copy_to_user(buffer, &stx, sizeof(stx)))
++		return -EFAULT;
++	return 0;
++}
++
++static KASUMI_NOCFI int kasumi_mount_stat_entry(int dfd,
++						struct filename *filename,
++						unsigned int flags,
++						unsigned int mask,
++						struct statx __user *buffer)
++{
++	struct kasumi_mount_stat_guard guard;
++	int ret;
++
++	kasumi_mount_stat_enter(&guard);
++	ret = kasumi_mount_stat_original(dfd, filename, flags, mask, buffer);
++	if (!ret && !READ_ONCE(kasumi_mount_stat_stopping) &&
++	    kasumi_mount_projection_active())
++		(void)kasumi_mount_stat_project_statx(buffer);
++	kasumi_mount_stat_leave(&guard);
++	return ret;
++}
++
++static KASUMI_NOCFI int kasumi_mount_stat_fd_entry(int fd, unsigned int flags,
++						   unsigned int mask,
++						   struct statx __user *buffer)
++{
++	struct kasumi_mount_stat_guard guard;
++	int ret;
++
++	kasumi_mount_stat_enter(&guard);
++	ret = kasumi_mount_stat_fd_original(fd, flags, mask, buffer);
++	if (!ret && !READ_ONCE(kasumi_mount_stat_stopping) &&
++	    kasumi_mount_projection_active())
++		(void)kasumi_mount_stat_project_statx(buffer);
++	kasumi_mount_stat_leave(&guard);
++	return ret;
++}
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ static KASUMI_NOCFI int kasumi_mount_stat_entry(kasumi_mount_stat_path path, int flags,
+ 					      struct kstat *stat, u32 request_mask)
++{
++	struct kasumi_mount_stat_guard guard;
++	int ret;
++
++	kasumi_mount_stat_enter(&guard);
++	ret = kasumi_mount_stat_original(path, flags, stat, request_mask);
++	if (!ret && !READ_ONCE(kasumi_mount_stat_stopping) && kasumi_mount_projection_active())
++		ret = kasumi_mount_stat_project(stat);
++	kasumi_mount_stat_leave(&guard);
++	return ret;
++}
+ #else
+ static KASUMI_NOCFI int kasumi_mount_stat_entry(int dfd, kasumi_mount_stat_filename filename,
+ 					      int flags, struct kstat *stat, u32 request_mask)
+-#endif
+ {
+ 	struct kasumi_mount_stat_guard guard;
+ 	int ret;
+ 
+ 	kasumi_mount_stat_enter(&guard);
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+-	ret = kasumi_mount_stat_original(path, flags, stat, request_mask);
+-#else
+ 	ret = kasumi_mount_stat_original(dfd, filename, flags, stat, request_mask);
+-#endif
+ 	if (!ret && !READ_ONCE(kasumi_mount_stat_stopping) && kasumi_mount_projection_active())
+ 		ret = kasumi_mount_stat_project(stat);
+ 	kasumi_mount_stat_leave(&guard);
+ 	return ret;
+ }
++#endif
+ 
+ static int kasumi_mount_stat_pre(struct kprobe *probe, struct pt_regs *regs)
+ {
+@@ -182,7 +285,14 @@ static int kasumi_mount_stat_pre(struct kprobe *probe, struct pt_regs *regs)
+ 	    kasumi_vfs_internal_current())
+ 		return 0;
+ 	atomic_inc(&kasumi_mount_stat_active);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++	instruction_pointer_set(regs,
++		probe == &kasumi_mount_stat_fd_probe ?
++			(unsigned long)kasumi_mount_stat_fd_entry :
++			(unsigned long)kasumi_mount_stat_entry);
++#else
+ 	instruction_pointer_set(regs, (unsigned long)kasumi_mount_stat_entry);
++#endif
+ 	return 1;
+ #else
+ 	return 0;
+@@ -207,6 +317,12 @@ KASUMI_NOCFI void kasumi_mount_stat_stop(void)
+ 		unregister_kprobe(&kasumi_mount_stat_probe);
+ 		kasumi_mount_stat_registered = false;
+ 	}
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++	if (kasumi_mount_stat_fd_registered) {
++		unregister_kprobe(&kasumi_mount_stat_fd_probe);
++		kasumi_mount_stat_fd_registered = false;
++	}
++#endif
+ 	wait_event(kasumi_mount_stat_wait, !atomic_read(&kasumi_mount_stat_active));
+ 	if (kasumi_mount_stat_tasks_barrier)
+ 		kasumi_mount_stat_tasks_barrier();
+@@ -214,7 +330,9 @@ KASUMI_NOCFI void kasumi_mount_stat_stop(void)
+ 
+ int kasumi_mount_stat_init(void)
+ {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++	unsigned long statx_addr, statx_fd_addr;
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ 	const char *symbol = "vfs_statx_path";
+ #else
+ 	const char *symbol = "vfs_statx";
+@@ -227,9 +345,37 @@ int kasumi_mount_stat_init(void)
+ 	return -EOPNOTSUPP;
+ #endif
+ 	kasumi_mount_stat_namespace_lock = (void *)kasumi_lookup_name_quiet("namespace_sem");
+-	kasumi_mount_stat_original = (void *)kasumi_lookup_callable_quiet(symbol);
+ 	kasumi_mount_stat_tasks_barrier =
+ 		(void *)kasumi_lookup_callable_quiet("synchronize_rcu_tasks");
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++	kasumi_mount_stat_original =
++		(void *)kasumi_lookup_callable_quiet("do_statx");
++	kasumi_mount_stat_fd_original =
++		(void *)kasumi_lookup_callable_quiet("do_statx_fd");
++	statx_addr = kasumi_lookup_name_quiet("do_statx");
++	statx_fd_addr = kasumi_lookup_name_quiet("do_statx_fd");
++	if (!kasumi_mount_stat_namespace_lock ||
++	    !kasumi_mount_stat_original ||
++	    !kasumi_mount_stat_fd_original || !statx_addr ||
++	    !statx_fd_addr || !kasumi_mount_stat_tasks_barrier)
++		return -EOPNOTSUPP;
++	kasumi_mount_stat_probe.addr = (void *)statx_addr;
++	kasumi_mount_stat_probe.pre_handler = kasumi_mount_stat_pre;
++	ret = register_kprobe(&kasumi_mount_stat_probe);
++	if (ret)
++		return ret;
++	kasumi_mount_stat_registered = true;
++	kasumi_mount_stat_fd_probe.addr = (void *)statx_fd_addr;
++	kasumi_mount_stat_fd_probe.pre_handler = kasumi_mount_stat_pre;
++	ret = register_kprobe(&kasumi_mount_stat_fd_probe);
++	if (ret) {
++		unregister_kprobe(&kasumi_mount_stat_probe);
++		kasumi_mount_stat_registered = false;
++		return ret;
++	}
++	kasumi_mount_stat_fd_registered = true;
++#else
++	kasumi_mount_stat_original = (void *)kasumi_lookup_callable_quiet(symbol);
+ 	if (!kasumi_mount_stat_namespace_lock || !kasumi_mount_stat_original ||
+ 	    !kasumi_mount_stat_tasks_barrier)
+ 		return -EOPNOTSUPP;
+@@ -239,6 +385,7 @@ int kasumi_mount_stat_init(void)
+ 	if (ret)
+ 		return ret;
+ 	kasumi_mount_stat_registered = true;
++#endif
+ 	WRITE_ONCE(kasumi_mount_stat_stopping, false);
+ 	kasumi_mount_view_publish_capabilities(kasumi_mount_stat_capabilities(), 0);
+ 	return 0;
