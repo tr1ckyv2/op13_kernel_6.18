@@ -329,6 +329,16 @@ edit("include/asm-generic/vmlinux.lds.h",
      "\t\t. = ALIGN(SZ_2M);\t/* op13 fork: 2MB PMD align (opt/common_fix.py) */\t\\\n"
      "\t\tTEXT_HOT\t\t\t\t\t\t\\\n")
 
+# Rust Binder: 非阻塞 read 的 EAGAIN 不是错误，不要 pr_warn_ratelimited（JlANBA 0004，日志降噪）
+edit("drivers/android/binder/thread.rs",
+     "\t\t\tif ret.is_err() && ret != Err(EINTR) {\n"
+     "\t\t\t\tpr_warn_ratelimited!(\n"
+     "\t\t\t\t\t\"Read failure {:?} in pid:{}\\n\",\n",
+     "\t\t\t// op13 fork: EAGAIN is no error (opt/common_fix.py)\n"
+     "\t\t\tif ret.is_err() && ret != Err(EINTR) && ret != Err(EAGAIN) {\n"
+     "\t\t\t\tpr_warn_ratelimited!(\n"
+     "\t\t\t\t\t\"Read failure {:?} in pid:{}\\n\",\n")
+
 # binder_debug 宏短路，避免无谓的 varargs 函数调用
 edit("drivers/android/binder.c",
      "static __printf(2, 3) void binder_debug(int mask, const char *format, ...)\n"

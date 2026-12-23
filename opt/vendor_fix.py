@@ -530,6 +530,91 @@ FIXES = [
      "\t\t\tp_oplus_adfr_params->sa_min_fps_updated = false;\n"
      "\t\t}\n",
      "op13 fork: keep ADFR min fps at 1 Hz after status reset in SA/SM modes"),
+    # ---- palazik be02c18 (JlANBA 6d4a847): IPA GSI start timeout GSI_ASSERT() (= BUG()) -> error ----
+    # gsi_start_channel() holds gsi_ctx->mlock when the channel does not start in time; its callers
+    # handle an error, so unlock and return the error instead of panicking.
+    ("**/dataipa/drivers/platform/msm/gsi/gsi.c",
+     "\t\tgsi_dump_ch_info(chan_hdl);\n\t\tGSI_ASSERT();\n\t}\n\n\tGSIDBG(\"GSI Channel=%lu Start success\\n\", chan_hdl);\n",
+     "\t\tgsi_dump_ch_info(chan_hdl);\n"
+     "\t\tmutex_unlock(&gsi_ctx->mlock);\t/* op13 fork: an error, not BUG() (opt/vendor_fix.py) */\n"
+     "\t\treturn -GSI_STATUS_ERROR;\n\t}\n\n\tGSIDBG(\"GSI Channel=%lu Start success\\n\", chan_hdl);\n",
+     "op13 fork: an error, not BUG()"),
+    # ---- palazik a8859c8: ADSP charger type uses 6.6's enum numbering (9 = APPLE_BRICK_ID); 6.18
+    # put PD_SPR_AVS (9) and PD_PPS_SPR_AVS (10) before APPLE_BRICK_ID (now 11). A 100 W SUPERVOOC
+    # brick on a non-OnePlus cable arrives as 9 and was read as PD_SPR_AVS, so it stayed a 500 mA
+    # SDP and SUPERVOOC never started. Renumber where the reply arrives, for every later reader.
+    ("**/charger_ic/oplus_hal_adsp.c",
+     "#define MODEL_DEBUG_BOARD\t\"Debug_Board\"\nstatic void handle_message(struct battery_chg_dev *bcdev, void *data,\n",
+     "#define MODEL_DEBUG_BOARD\t\"Debug_Board\"\n"
+     "/* op13 fork: fw usb type number (opt/vendor_fix.py) */\n"
+     "#define OP13_FW_USB_TYPE_APPLE_BRICK_ID\t9\n"
+     "static inline u32 op13_fw_usb_type(u32 v)\n"
+     "{\n"
+     "\treturn v == OP13_FW_USB_TYPE_APPLE_BRICK_ID ? POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID : v;\n"
+     "}\n\n"
+     "static void handle_message(struct battery_chg_dev *bcdev, void *data,\n",
+     "op13 fork: fw usb type number"),
+    ("**/charger_ic/oplus_hal_adsp.c",
+     "\tcase BC_USB_STATUS_GET:\n\t\tpst = &bcdev->psy_list[PSY_TYPE_USB];\n"
+     "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+     "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->value;\n",
+     "\tcase BC_USB_STATUS_GET:\n\t\tpst = &bcdev->psy_list[PSY_TYPE_USB];\n"
+     "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+     "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->property_id == USB_ADAP_TYPE ?\n"
+     "\t\t\t\top13_fw_usb_type(resp_msg->value) : resp_msg->value;\t/* op13 fork: USB_ADAP_TYPE renumber */\n",
+     "op13 fork: USB_ADAP_TYPE renumber"),
+    ("**/charger_ic/oplus_hal_adsp.c",
+     "\tcase OPLUS_OPCODE_GET_REQ:\n\t\tpst = &bcdev->oplus_psy;\n"
+     "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+     "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->value;\n",
+     "\tcase OPLUS_OPCODE_GET_REQ:\n\t\tpst = &bcdev->oplus_psy;\n"
+     "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+     "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->property_id == OPLUS_USB_TYPE ?\n"
+     "\t\t\t\top13_fw_usb_type(resp_msg->value) : resp_msg->value;\t/* op13 fork: OPLUS_USB_TYPE renumber */\n",
+     "op13 fork: OPLUS_USB_TYPE renumber"),
+    # ---- palazik 61ba875 (JlANBA dee6b61): qcacld 6.7+ hdd_wiphy_lock(NULL, wdev) called
+    # wiphy_lock(NULL) (NULL mutex) in the SoftAP channel-switch/CSA paths -> panic. Lock the wdev's
+    # wiphy instead. Our qcacld comes from the OnePlus 15 tree (pass 2, P2): run with --only qcacld
+    # there, and verify in build_vendor.
+    ("**/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h",
+     "#else\nstatic inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\twiphy_lock(wiphy);\n}\n\n"
+     "static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\twiphy_unlock(wiphy);\n}\n#endif",
+     "#else\nstatic inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\tif (!wiphy && dev_ptr)\t/* op13 fork: the wdev's wiphy (opt/vendor_fix.py) */\n"
+     "\t\twiphy = dev_ptr->wiphy;\n\tif (wiphy)\n\t\twiphy_lock(wiphy);\n}\n\n"
+     "static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\tif (!wiphy && dev_ptr)\n\t\twiphy = dev_ptr->wiphy;\n\tif (wiphy)\n\t\twiphy_unlock(wiphy);\n}\n#endif",
+     "op13 fork: the wdev's wiphy"),
+    # ---- JlANBA 9dcbdbb: qcom-hv-haptics promoted every dev_dbg() to dev_err() under
+    # OPLUS_FEATURE_CHG_BASIC (thousands of vibration log lines); keep dev_dbg as debug and make the
+    # aac fill time line dev_dbg too. Runs on the SoC tree (build_soc, --only qcom-hv-haptics).
+    ("**/drivers/input/misc/qcom-hv-haptics.c",
+     "#ifdef OPLUS_FEATURE_CHG_BASIC\n"
+     "#undef dev_dbg\n"
+     "#define dev_dbg dev_err\n"
+     "#endif",
+     "#if 0 /* op13 fork: haptics dev_dbg stays debug, no tap spam (opt/vendor_fix.py) */\n"
+     "#undef dev_dbg\n"
+     "#define dev_dbg dev_err\n"
+     "#endif",
+     "op13 fork: haptics dev_dbg"),
+    ("**/drivers/input/misc/qcom-hv-haptics.c",
+     "\t\tdev_err(chip->dev, \"aac fill time %d\\n\", fill);",
+     "\t\tdev_dbg(chip->dev, \"aac fill time %d\\n\", fill);\t/* op13 fork: haptics aac fill */",
+     "op13 fork: haptics aac fill"),
+]
+
+# (pattern, old, new, done): old is replaced at its first occurrence only (Jlanba/palazik used
+# replace(old, new, 1)); the old text must be present, otherwise the build stops.
+LOOSE_FIXES = [
+    # ---- JlANBA 9dcbdbb: smcinvoke piggyback "invalid scenario" pr_err() is harmless and floods
+    # dmesg (hundreds of lines per boot); make it pr_debug. Runs on the techpack tree (build_tp).
+    ("**/securemsm-kernel/smcinvoke/compat/smcinvoke.c",
+     "\tpr_err(\"%s: invalid scenario\\n\", __func__);",
+     "\tpr_debug(\"%s: invalid scenario\\n\", __func__);\t/* op13 fork: smcinvoke log spam (opt/vendor_fix.py) */",
+     "op13 fork: smcinvoke log spam"),
 ]
 
 RL_MARK = "/* op13 fork: rate-limited (opt/vendor_fix.py) */"
@@ -611,6 +696,24 @@ for pattern, old, new, done in FIXES:
             continue
         if t.count(old) != 1:
             sys.exit(f"vendor_fix: {rel}: anchor found {t.count(old)} times: {old.strip()[:70]!r}")
+        with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            f.write(t.replace(old, new, 1))
+        print(f"vendor_fix: {rel}")
+        n += 1
+
+for pattern, old, new, done in LOOSE_FIXES:
+    if ONLY and ONLY not in pattern:
+        continue
+    paths = files(pattern)
+    if not paths:
+        continue
+    for p in paths:
+        rel = p.relative_to(T)
+        t = p.read_text(encoding="utf-8", errors="surrogateescape")
+        if done in t:
+            continue
+        if old not in t:
+            sys.exit(f"vendor_fix: {rel}: anchor not found: {old.strip()[:70]!r}")
         with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
             f.write(t.replace(old, new, 1))
         print(f"vendor_fix: {rel}")

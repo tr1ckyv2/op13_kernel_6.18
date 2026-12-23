@@ -348,6 +348,10 @@ while IFS='|' read -r _rel _want; do
 done <<'OP13FIX'
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_cb)
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
+vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|op13 fork: an error, not BUG()
+vendor/oplus/kernel/charger/v2/charger_ic/oplus_hal_adsp.c|op13 fork: fw usb type number
+vendor/oplus/kernel/charger/v2/charger_ic/oplus_hal_adsp.c|op13 fork: USB_ADAP_TYPE renumber
+vendor/oplus/kernel/charger/v2/charger_ic/oplus_hal_adsp.c|op13 fork: OPLUS_USB_TYPE renumber
 vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c|op13: rate-limited
 vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|op13 fork: 6.18 Rust ashmem private_data
 vendor/oplus/kernel/mm/mm_osvelte/proc-memstat.c|op13 fork: 6.18 Rust ashmem private_data
@@ -393,10 +397,14 @@ else
 	# 它 open(p,"w") 原地写 .c，而 vp_save 用 cp -al 硬链接：必须先打完补丁再存缓存，
 	# 否则补丁经硬链接改写缓存里的 .c（缓存命中时又打一遍）。缓存里的树已带上这个修复
 	python3 -I "$ROOT/scripts/vendor_fix.py" --only qcacld "$P2/tree"
+	# op13 fork: qcacld hdd_wiphy_lock(NULL, wdev) 的 wiphy 修复（opt/vendor_fix.py）
+	python3 -I "$ROOT/opt/vendor_fix.py" --only qcacld "$P2/tree"
 	if [ -n "$VK2" ]; then
 		vp_save "$P2" "op15-$VK2"
 	fi
 fi
+grep -q "op13 fork: the wdev's wiphy" "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h" \
+	|| { echo "build_vendor: opt wiphy 修复未生效（P2 wlan_hdd_main.h）"; exit 1; }
 '''
 
 DROPPED_BLOCK = '''# ---- op13 fork: opt/mods-drop.txt 模块裁剪（opt/apply.sh 注入；并入上游的 DROP 列表）----
@@ -725,20 +733,47 @@ fi
         if s.count(anchor) != 1:
             raise SystemExit("[opt] build_soc.sh: final exit anchor count != 1")
         s = s.replace(anchor, check + anchor, 1)
+    # qcom-hv-haptics 日志降噪（JlANBA 9dcbdbb，opt/vendor_fix.py）
+    if "--only qcom-hv-haptics" not in s:
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_soc.sh: soc_fix.py anchor count != 1")
+        add = ('# op13 fork: qcom-hv-haptics 日志降噪（opt/vendor_fix.py）\n'
+               'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only qcom-hv-haptics "$S"\n'
+               'grep -q "op13 fork: haptics dev_dbg" "$S/drivers/input/misc/qcom-hv-haptics.c" \\\n'
+               '\t|| { echo "build_soc: opt haptics 修复未生效"; exit 1; }\n')
+        s = s.replace(anchor, anchor + add, 1)
+        print("[opt] build_soc.sh: 注入 opt/vendor_fix.py（qcom-hv-haptics）")
     write(rel, s)
 
 
 def patch_build_tp():
-    """Set the Adreno 830 idle timeout in both GPUVARS and the generated header."""
+    """Set the Adreno 830 idle timeout and trim smcinvoke log spam."""
     rel = "scripts/build_tp.sh"
     s = read(rel)
     anchor = '\t\tcase " $GPUOFF " in'
     timeout = '\t\tif [ "$k" = CONFIG_QCOM_KGSL_IDLE_TIMEOUT ] && [ "$v" -gt 60 ]; then v=60; fi\n'
-    if timeout in s:
-        return
-    if s.count(anchor) != 1:
-        raise SystemExit("[opt] build_tp.sh: gpuconf filter anchor count != 1")
-    write(rel, s.replace(anchor, timeout + anchor, 1))
+    changed = False
+    if timeout not in s:
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_tp.sh: gpuconf filter anchor count != 1")
+        s = s.replace(anchor, timeout + anchor, 1)
+        changed = True
+    # smcinvoke 日志降噪（JlANBA 9dcbdbb，opt/vendor_fix.py）
+    if "--only smcinvoke" not in s:
+        anchor = 'python3 -I "$ROOT/scripts/tp_op13_fix.py" "$TP"\n'
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_tp.sh: tp_op13_fix.py anchor count != 1")
+        add = ('# op13 fork: smcinvoke 日志降噪（opt/vendor_fix.py）\n'
+               'if [ -f "$TP/securemsm-kernel/smcinvoke/compat/smcinvoke.c" ]; then\n'
+               '\tpython3 -I "$ROOT/opt/vendor_fix.py" --if-present --only smcinvoke "$TP"\n'
+               '\tgrep -q "op13 fork: smcinvoke log spam" "$TP/securemsm-kernel/smcinvoke/compat/smcinvoke.c" \\\n'
+               '\t\t|| { echo "build_tp: opt smcinvoke 修复未生效"; exit 1; }\n'
+               'fi\n')
+        s = s.replace(anchor, anchor + add, 1)
+        changed = True
+        print("[opt] build_tp.sh: 注入 opt/vendor_fix.py（smcinvoke）")
+    if changed:
+        write(rel, s)
 
 
 def patch_build_vendor():
