@@ -1,0 +1,128 @@
+diff --git a/src/core/kasumi_dirhijack.c b/src/core/kasumi_dirhijack.c
+index a8ff664..e729f14 100644
+--- a/src/core/kasumi_dirhijack.c
++++ b/src/core/kasumi_dirhijack.c
+@@ -33,14 +33,19 @@
+  *
+  * Author: Anatdx
+  */
++#include <linux/cache.h>
+ #include <linux/dcache.h>
+ #include <linux/fs.h>
+ #include <linux/fsnotify_backend.h>
++#include <linux/hash.h>
+ #include <linux/kprobes.h>
+ #include <uapi/linux/magic.h>
+ #include <linux/hashtable.h>
+ #include <linux/list.h>
++#include <linux/list_bl.h>
+ #include <linux/llist.h>
++#include <linux/lockdep.h>
++#include <linux/rculist_bl.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/namei.h>
+@@ -204,6 +209,73 @@ static void (*kasumi_dh_native_add)(struct dentry *, struct inode *,
+ static void (*kasumi_dh_native_add)(struct dentry *, struct inode *);
+ #endif
+ 
++/*
++ * ThinLTO can inline the static dcache.c helpers __d_rehash() and
++ * __d_lookup_unhash() away, so kallsyms may not provide them.  The hash
++ * tables themselves are still present; reproduce the two small helpers
++ * against them when the callable symbols are missing.
++ */
++static unsigned int *kasumi_dh_hash_shift;
++static struct hlist_bl_head **kasumi_dh_dentry_hashtable;
++static struct hlist_bl_head *kasumi_dh_in_lookup_hashtable;
++
++static bool kasumi_dh_hash_tables_resolve(void)
++{
++	if (!kasumi_dh_hash_shift)
++		kasumi_dh_hash_shift = (void *)kasumi_lookup_name_quiet(
++			"d_hash_shift");
++	if (!kasumi_dh_dentry_hashtable)
++		kasumi_dh_dentry_hashtable = (void *)kasumi_lookup_name_quiet(
++			"dentry_hashtable");
++	if (!kasumi_dh_in_lookup_hashtable)
++		kasumi_dh_in_lookup_hashtable =
++			(void *)kasumi_lookup_name_quiet("in_lookup_hashtable");
++	return kasumi_dh_hash_shift && kasumi_dh_dentry_hashtable &&
++	       kasumi_dh_in_lookup_hashtable;
++}
++
++static struct hlist_bl_head *kasumi_dh_hash_bucket(unsigned long hashlen)
++{
++	return READ_ONCE(*kasumi_dh_dentry_hashtable) +
++	       ((u32)hashlen >> READ_ONCE(*kasumi_dh_hash_shift));
++}
++
++static struct hlist_bl_head *
++kasumi_dh_in_lookup_bucket(const struct dentry *parent, unsigned int hash)
++{
++	hash += (unsigned long)parent / L1_CACHE_BYTES;
++	return kasumi_dh_in_lookup_hashtable + hash_32(hash, 10);
++}
++
++static void KASUMI_NOCFI kasumi_dh_local_rehash(struct dentry *entry)
++{
++	struct hlist_bl_head *b = kasumi_dh_hash_bucket(entry->d_name.hash);
++
++	hlist_bl_lock(b);
++	hlist_bl_add_head_rcu(&entry->d_hash, b);
++	hlist_bl_unlock(b);
++}
++
++static wait_queue_head_t *KASUMI_NOCFI
++kasumi_dh_local_lookup_unhash(struct dentry *dentry)
++{
++	wait_queue_head_t *d_wait;
++	struct hlist_bl_head *b;
++
++	lockdep_assert_held(&dentry->d_lock);
++	b = kasumi_dh_in_lookup_bucket(dentry->d_parent,
++				       dentry->d_name.hash);
++	hlist_bl_lock(b);
++	dentry->d_flags &= ~DCACHE_PAR_LOOKUP;
++	__hlist_bl_del(&dentry->d_u.d_in_lookup_hash);
++	d_wait = dentry->d_wait;
++	dentry->d_wait = NULL;
++	hlist_bl_unlock(b);
++	INIT_HLIST_NODE(&dentry->d_u.d_alias);
++	INIT_LIST_HEAD(&dentry->d_lru);
++	return d_wait;
++}
++
+ #define KASUMI_DH_DOP_AUTO_RETIRE	0
+ #define KASUMI_DH_DOP_KEEP_HASHED	1
+ 
+@@ -3155,16 +3227,24 @@ int kasumi_dirhijack_init(void)
+ 	}
+ 	WRITE_ONCE(kasumi_dh_add_registered, true);
+ 
+-	kasumi_dh_native_add = (void *)kasumi_lookup_callable_quiet("__d_add");
++		kasumi_dh_native_add = (void *)kasumi_lookup_callable_quiet("__d_add");
+ 	if (!kasumi_dh_native_add) {
+ 		kasumi_dh_native_rehash =
+-		    (void *)kasumi_lookup_callable_quiet("__d_rehash");
++			(void *)kasumi_lookup_callable_quiet("__d_rehash");
+ 		kasumi_dh_native_lookup_unhash =
+-		    (void *)kasumi_lookup_callable_quiet("__d_lookup_unhash");
++			(void *)kasumi_lookup_callable_quiet("__d_lookup_unhash");
+ 		if (!kasumi_dh_native_rehash ||
+ 		    !kasumi_dh_native_lookup_unhash) {
+-			ret = -EOPNOTSUPP;
+-			goto fail_add;
++			if (!kasumi_dh_hash_tables_resolve()) {
++				ret = -EOPNOTSUPP;
++				goto fail_add;
++			}
++			if (!kasumi_dh_native_rehash)
++				kasumi_dh_native_rehash =
++					kasumi_dh_local_rehash;
++			if (!kasumi_dh_native_lookup_unhash)
++				kasumi_dh_native_lookup_unhash =
++					kasumi_dh_local_lookup_unhash;
+ 		}
+ 		kasumi_dh_native_add = kasumi_dh_add_directory;
+ 	}
