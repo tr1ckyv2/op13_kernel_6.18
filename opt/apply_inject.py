@@ -387,7 +387,8 @@ if [ -n "${OP13_PEACH_SKIP:-}" ]; then
 	rm -f "$HAVE/qca_cld3_peach_v2.ko"
 fi'''
 
-VENDOR_CACHE_P2 = r'''VK2=$(vp_key 2>/dev/null || true)
+VENDOR_CACHE_P2 = r'''WIPHY_H="$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h"
+VK2=$(vp_key 2>/dev/null || true)
 if [ -n "$VK2" ] && vp_restore "$P2" "op15-$VK2"; then
 	:
 else
@@ -398,13 +399,20 @@ else
 	# 否则补丁经硬链接改写缓存里的 .c（缓存命中时又打一遍）。缓存里的树已带上这个修复
 	python3 -I "$ROOT/scripts/vendor_fix.py" --only qcacld "$P2/tree"
 	# op13 fork: qcacld hdd_wiphy_lock(NULL, wdev) 的 wiphy 修复（opt/vendor_fix.py）
-	python3 -I "$ROOT/opt/vendor_fix.py" --only qcacld "$P2/tree"
+	# 只有定义了这个函数的树才需要（一加 15 的 qcacld 没有这个函数）
+	if grep -q "static inline void hdd_wiphy_lock" "$WIPHY_H" 2>/dev/null; then
+		python3 -I "$ROOT/opt/vendor_fix.py" --only qcacld "$P2/tree"
+	fi
 	if [ -n "$VK2" ]; then
 		vp_save "$P2" "op15-$VK2"
 	fi
 fi
-grep -q "op13 fork: the wdev's wiphy" "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h" \
-	|| { echo "build_vendor: opt wiphy 修复未生效（P2 wlan_hdd_main.h）"; exit 1; }
+if grep -q "static inline void hdd_wiphy_lock" "$WIPHY_H" 2>/dev/null; then
+	grep -q "op13 fork: the wdev's wiphy" "$WIPHY_H" \
+		|| { echo "build_vendor: opt wiphy 修复未生效（P2 wlan_hdd_main.h）"; exit 1; }
+else
+	echo "build_vendor: P2 wlan_hdd_main.h has no hdd_wiphy_lock, wiphy fix skipped"
+fi
 '''
 
 DROPPED_BLOCK = '''# ---- op13 fork: opt/mods-drop.txt 模块裁剪（opt/apply.sh 注入；并入上游的 DROP 列表）----

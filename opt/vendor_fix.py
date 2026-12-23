@@ -594,8 +594,8 @@ FIXES = [
      "op13 fork: OPLUS_USB_TYPE renumber"),
     # ---- palazik 61ba875 (JlANBA dee6b61): qcacld 6.7+ hdd_wiphy_lock(NULL, wdev) called
     # wiphy_lock(NULL) (NULL mutex) in the SoftAP channel-switch/CSA paths -> panic. Lock the wdev's
-    # wiphy instead. Our qcacld comes from the OnePlus 15 tree (pass 2, P2): run with --only qcacld
-    # there, and verify in build_vendor.
+    # wiphy instead. The op13 tree has this function; the OnePlus 15 tree (pass 2, P2) does not,
+    # so build_vendor runs --only qcacld there only when the header defines it.
     ("**/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h",
      "#else\nstatic inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
      "{\n\twiphy_lock(wiphy);\n}\n\n"
