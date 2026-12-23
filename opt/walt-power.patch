@@ -1,0 +1,287 @@
+OnePlus 13: tune WALT for interactive use on SM8750.
+
+Use the existing zone_max_util_pct mechanism for policy0. The kHz thresholds
+refer to unboosted demand, before the target load multiplier. Above the last
+zone WALT uses its standard 80% target. Cached and userspace settings win.
+
+Bound the duration of each input boost separately from its requested duration.
+The module parameter input_boost_max_ms=0 restores the uncapped vendor behavior.
+
+On SUN/SUNP, reduce the weight of the other cluster's load below the regular
+pipeline sync thresholds. Keep the separate 60 fps table and high-load weights.
+
+Shorten Smart Frequency release times on SUN/SUNP. The daily_cpu module
+parameter controls a separate governor ceiling of 2400000/3513600 kHz.
+Allow normal WALT decisions for up to 500 ms of a launch scene and while
+OnePlus game-group threads are running. Keep lower caps and driver QoS.
+
+diff --git a/cpufreq_walt.c b/cpufreq_walt.c
+--- a/cpufreq_walt.c
++++ b/cpufreq_walt.c
+@@ -317,6 +317,7 @@
+ {
+ 	struct cpufreq_policy *policy = wg_policy->policy;
+ 	unsigned int freq, raw_freq, final_freq, mod_freq, mod_adap_freq;
++	unsigned int daily_limit;
+ 	struct waltgov_cpu *wg_driv_cpu = &per_cpu(waltgov_cpu, wg_policy->driving_cpu);
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, wg_policy->driving_cpu);
+ 	struct walt_sched_cluster *cluster = NULL;
+@@ -437,6 +438,13 @@
+ 		wg_driv_cpu->reasons |= CPUFREQ_REASON_PARTIAL_HALT_CAP_BIT;
+ 	}
+ 
++	/* Limit the governor request before caching and resolving policy QoS. */
++	daily_limit = walt_daily_cpu_limit(wg_policy, cluster->id, time);
++	if (freq > daily_limit) {
++		freq = daily_limit;
++		wg_driv_cpu->reasons |= CPUFREQ_REASON_DAILY_CAP_BIT;
++	}
++
+ 	if ((wg_driv_cpu->flags & WALT_CPUFREQ_UCLAMP_BIT) &&
+ 		((wrq->uclamp_limit[UCLAMP_MIN] != 0) ||
+ 			(wrq->uclamp_limit[UCLAMP_MAX] != SCHED_CAPACITY_SCALE)))
+@@ -1513,6 +1521,18 @@
+ 			-1, sizeof(tunables->zone_util_pct));
+ 
+ 	memset(wg_policy->zone_util, -1, sizeof(wg_policy->zone_util));
++
++	/* OnePlus 13: seed policy0 once, before userspace can change the zones. */
++	if (cpumask_first(policy->related_cpus) == 0 &&
++	    !per_cpu(cached_tunables, policy->cpu)) {
++		tunables->hispeed_load = 95;
++		tunables->zone_util_pct[0][0] = 1152000;
++		tunables->zone_util_pct[0][1] = 90;
++		tunables->zone_util_pct[1][0] = 1785600;
++		tunables->zone_util_pct[1][1] = 85;
++		update_util_inflate_factor(tunables, wg_policy);
++		cluster_zones_initialized[cpu_cluster(policy->cpu)->id] = 1;
++	}
+ 
+ 	if (is_min_possible_cluster_cpu(policy->cpu))
+ 		tunables->rtg_boost_freq = DEFAULT_SILVER_RTG_BOOST_FREQ;
+diff --git a/input-boost.c b/input-boost.c
+--- a/input-boost.c
++++ b/input-boost.c
+@@ -12,6 +12,7 @@
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/input.h>
++#include <linux/module.h>
+ #include <linux/time.h>
+ #include <linux/sysfs.h>
+ #include <linux/pm_qos.h>
+@@ -59,6 +60,10 @@
+ static struct workqueue_struct *input_boost_wq;
+ 
+ static struct work_struct input_boost_work;
++
++static unsigned int input_boost_max_ms = 80;
++module_param(input_boost_max_ms, uint, 0644);
++MODULE_PARM_DESC(input_boost_max_ms, "Maximum input boost duration in ms (0 = uncapped)");
+ 
+ static bool sched_boost_active;
+ 
+@@ -155,6 +160,7 @@
+ static void do_input_boost(struct work_struct *work)
+ {
+ 	unsigned int cpu, ret;
++	unsigned int boost_ms, max_ms;
+ 	struct cpu_sync *i_sync_info;
+ 
+ 	cancel_delayed_work_sync(&input_boost_rem);
+@@ -197,8 +203,13 @@
+ 			sched_boost_active = true;
+ 	}
+ 
++	boost_ms = READ_ONCE(sysctl_input_boost_ms);
++	max_ms = READ_ONCE(input_boost_max_ms);
++	if (max_ms)
++		boost_ms = min(boost_ms, max_ms);
++
+ 	queue_delayed_work(input_boost_wq, &input_boost_rem,
+-					msecs_to_jiffies(sysctl_input_boost_ms));
++			   msecs_to_jiffies(boost_ms));
+ }
+ 
+ static void inputboost_input_event(struct input_handle *handle,
+diff --git a/smart_freq.c b/smart_freq.c
+--- a/smart_freq.c
++++ b/smart_freq.c
+@@ -690,6 +690,7 @@
+ void smart_freq_init(const char *name)
+ {
+ 	struct walt_sched_cluster *cluster;
++	bool sun = name && (!strcmp(name, "SUN") || !strcmp(name, "SUNP"));
+ 	int i = 0, j;
+ 
+ 	for_each_sched_cluster(cluster) {
+@@ -730,19 +731,27 @@
+ 	if (!name)
+ 		goto done;
+ 
+-	if (!strcmp(name, "SUN") || !strcmp(name, "SUNP") || !strcmp(name, "CANOE")
+-			|| !strcmp(name, "ALOR_INTERPOSER")) {
++	if (sun || !strcmp(name, "CANOE") || !strcmp(name, "ALOR_INTERPOSER")) {
++		if (sun)
++			soc_feat_set(SOC_ENABLE_DAILY_CPU_BIT);
++
+ 		for_each_sched_cluster(cluster) {
++			struct smart_freq_legacy_reason_config *cfg =
++				cluster->smart_freq_info->legacy_reason_config;
++
++			if (cluster->id > 1)
++				continue;
++			cfg[SUSTAINED_HIGH_UTIL_SMART_FREQ].hyst_ns =
++				(sun ? 400 : 1000) * NSEC_PER_MSEC;
++			cfg[BIG_TASKCNT_SMART_FREQ].hyst_ns =
++				(sun ? 400 : 1000) * NSEC_PER_MSEC;
++			cfg[TRAILBLAZER_SMART_FREQ].hyst_ns =
++				(sun ? 150 : 300) * NSEC_PER_MSEC;
++
+ 			if (cluster->id == 0) {
+ 				/* Legacy */
+ 				cluster->smart_freq_info->legacy_reason_config[0].freq_allowed =
+ 					2400000;
+-				cluster->smart_freq_info->legacy_reason_config[2].hyst_ns =
+-					1000000000;
+-				cluster->smart_freq_info->legacy_reason_config[3].hyst_ns =
+-					1000000000;
+-				cluster->smart_freq_info->legacy_reason_config[4].hyst_ns =
+-					300000000;
+ 				cluster->smart_freq_info->smart_freq_participation_mask |=
+ 					BIT(BOOST_SMART_FREQ) |
+ 					BIT(SUSTAINED_HIGH_UTIL_SMART_FREQ) |
+@@ -777,12 +786,6 @@
+ 				/* Legacy */
+ 				cluster->smart_freq_info->legacy_reason_config[0].freq_allowed =
+ 					3513600;
+-				cluster->smart_freq_info->legacy_reason_config[2].hyst_ns =
+-					1000000000;
+-				cluster->smart_freq_info->legacy_reason_config[3].hyst_ns =
+-					1000000000;
+-				cluster->smart_freq_info->legacy_reason_config[4].hyst_ns =
+-					300000000;
+ 				cluster->smart_freq_info->smart_freq_participation_mask |=
+ 					BIT(BOOST_SMART_FREQ) |
+ 					BIT(SUSTAINED_HIGH_UTIL_SMART_FREQ) |
+diff --git a/walt.c b/walt.c
+--- a/walt.c
++++ b/walt.c
+@@ -5679,6 +5679,59 @@
+ 	}
+ }
+ 
++static bool daily_cpu = true;
++module_param(daily_cpu, bool, 0644);
++MODULE_PARM_DESC(daily_cpu, "Limit SUN WALT requests outside launches and games");
++
++static u64 game_until;
++
++/* Match the GROUP_BIT_MASK layout in both OnePlus frame_group.c versions. */
++static inline void walt_note_game_task(struct task_struct *next, u64 now)
++{
++#if IS_ENABLED(CONFIG_OPLUS_FEATURE_FRAME_BOOST) && IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_ASSIST)
++	struct oplus_task_struct *ots;
++
++	/* Keep this shared hint across frame gaps, without writing on every switch. */
++	if (!soc_feat(SOC_ENABLE_DAILY_CPU_BIT) || !READ_ONCE(daily_cpu) ||
++	    !next->mm || now + 50 * NSEC_PER_MSEC < READ_ONCE(game_until))
++		return;
++
++	ots = get_oplus_task_struct(next);
++	if (!IS_ERR_OR_NULL(ots) &&
++	    (READ_ONCE(ots->fbg_state) & BIT(GAME_FRAME_GROUP_ID + 1)))
++		WRITE_ONCE(game_until, now + 150 * NSEC_PER_MSEC);
++#endif
++}
++
++/* The policy update lock serializes the launch deadline. */
++unsigned int walt_daily_cpu_limit(struct waltgov_policy *wg_policy, int id, u64 now)
++{
++	if (!soc_feat(SOC_ENABLE_DAILY_CPU_BIT) || !READ_ONCE(daily_cpu))
++		return UINT_MAX;
++
++#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_ASSIST)
++	if (sched_assist_scene(SA_LAUNCH)) {
++		if (!wg_policy->launch_until)
++			wg_policy->launch_until = now + 500 * NSEC_PER_MSEC;
++		if (now < wg_policy->launch_until)
++			return UINT_MAX;
++	} else {
++		wg_policy->launch_until = 0;
++	}
++#endif
++	if (now < READ_ONCE(game_until))
++		return UINT_MAX;
++
++	switch (id) {
++	case 0:
++		return 2400000;
++	case 1:
++		return 3513600;
++	default:
++		return UINT_MAX;
++	}
++}
++
+ static void android_rvh_schedule(void *unused, struct task_struct *prev,
+ 		struct task_struct *next, struct rq *rq)
+ {
+@@ -5705,6 +5758,7 @@
+ 		wrq->mvp_arrival_time = 0;
+ 
+ 	if (likely(prev != next)) {
++		walt_note_game_task(next, wallclock);
+ #if (!IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT))
+ 		if (!task_is_runnable(prev))
+ 			wts->last_sleep_ts = wallclock;
+diff --git a/walt.h b/walt.h
+--- a/walt.h
++++ b/walt.h
+@@ -100,6 +100,7 @@
+ #define SOC_ENABLE_PIPELINE_SWAPPING_BIT		BIT(9)
+ #define SOC_ENABLE_THERMAL_HALT_LOW_FREQ_BIT		BIT(10)
+ #define SOC_ENABLE_SINGLE_THREAD_PIPELINE_PINNING	BIT(11)
++#define SOC_ENABLE_DAILY_CPU_BIT			BIT(12)
+ 
+ extern int soc_sched_lib_name_capacity;
+ 
+@@ -366,6 +367,7 @@
+ 	bool			rtg_boost_flag;
+ 	bool			hispeed_flag;
+ 	bool			conservative_pl_flag;
++	u64			launch_until;
+ };
+ 
+ DECLARE_PER_CPU(struct walt_rq, walt_rq);
+@@ -429,6 +431,7 @@
+ extern int sched_busy_hyst_handler(const struct ctl_table *table, int write,
+ 			void __user *buffer, size_t *lenp, loff_t *ppos);
+ extern u64 walt_sched_clock(void);
++extern unsigned int walt_daily_cpu_limit(struct waltgov_policy *wg_policy, int id, u64 now);
+ extern void walt_init_tg(struct task_group *tg);
+ extern void walt_init_background_tg(struct task_group *tg);
+ extern void walt_init_topapp_tg(struct task_group *tg);
+@@ -649,6 +652,7 @@
+ #define CPUFREQ_REASON_IPC_SMART_FREQ_BIT	BIT(18)
+ #define CPUFREQ_REASON_UCLAMP_BIT		BIT(19)
+ #define CPUFREQ_REASON_PIPELINE_BUSY_BIT	BIT(20)
++#define CPUFREQ_REASON_DAILY_CAP_BIT		BIT(21)
+ 
+ enum sched_boost_policy {
+ 	SCHED_BOOST_NONE,
+diff --git a/walt_config.c b/walt_config.c
+--- a/walt_config.c
++++ b/walt_config.c
+@@ -145,6 +145,11 @@
+ 		sysctl_cluster10_load_sync[0]	= 512;
+ 		sysctl_cluster10_load_sync[1]	= 90;
+ 		sysctl_cluster10_load_sync[2]	= 90;
++		/* Ease cross-cluster frequency boosts for light pipeline work. */
++		if (!strcmp(name, "SUN") || !strcmp(name, "SUNP")) {
++			sysctl_cluster01_load_sync[1] = 75;
++			sysctl_cluster10_load_sync[1] = 70;
++		}
+ 		load_sync_util_thres[0][1]	= sysctl_cluster01_load_sync[0];
+ 		load_sync_low_pct[0][1]		= sysctl_cluster01_load_sync[1];
+ 		load_sync_high_pct[0][1]	= sysctl_cluster01_load_sync[2];

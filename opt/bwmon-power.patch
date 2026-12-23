@@ -1,0 +1,77 @@
+OnePlus 13: shorten stale DDR and LLCC bandwidth votes on falling load.
+
+Only adjust the standard bwmon path. Keep rising requests, explicit boosts,
+GEAS frame/timer votes, guard bands, and minimum frequency handling intact.
+Set the bwmon fast_decay parameter to zero for the original behavior.
+
+diff --git a/drivers/soc/qcom/dcvs/bwmon.c b/drivers/soc/qcom/dcvs/bwmon.c
+--- a/drivers/soc/qcom/dcvs/bwmon.c
++++ b/drivers/soc/qcom/dcvs/bwmon.c
+@@ -37,6 +37,11 @@
+ static DEFINE_SPINLOCK(mon_irq_lock);
+ static DEFINE_MUTEX(bwmon_lock);
+ static struct workqueue_struct *bwmon_wq;
++
++static bool fast_decay = true;
++module_param(fast_decay, bool, 0644);
++MODULE_PARM_DESC(fast_decay, "Release stale DDR and LLCC bandwidth after a load drop");
++
+ static u32 get_dst_from_map(struct bw_hwmon *hw, u32 src_vote);
+ 
+ struct qcom_bwmon_attr {
+@@ -592,6 +597,18 @@
+ 	return KHZ_TO_MBPS(node->max_freq, node->hw->dcvs_width);
+ }
+ 
++static bool bwmon_fast_decay(struct hwmon_node *node)
++{
++	if (!READ_ONCE(fast_decay) || node->wake == UP_WAKE || READ_ONCE(node->cur_sched_boost))
++		return false;
++#if IS_ENABLED(CONFIG_OPLUS_FEATURE_GEAS_FDRIVE)
++	if (READ_ONCE(node->geas_frame_bw.frame_drive) ||
++	    READ_ONCE(node->geas_frame_bw.timer_drive))
++		return false;
++#endif
++	return node->hw->dcvs_hw == DCVS_DDR || node->hw->dcvs_hw == DCVS_LLCC;
++}
++
+ #define HIST_PEAK_TOL	75
+ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
+ 					struct dcvs_freq *freq_mbps)
+@@ -601,6 +618,7 @@
+ 	unsigned long hist_lo_tol, hyst_lo_tol;
+ 	struct bw_hwmon *hw = node->hw;
+ 	unsigned int new_bw, io_percent = node->io_percent;
++	bool release_peak;
+ 	ktime_t ts;
+ 	unsigned int ms = 0;
+ 
+@@ -697,6 +715,18 @@
+ 
+ 	if (node->hyst_trig_win)
+ 		node->hyst_trig_win--;
++
++	/*
++	 * After a drop of at least 50%, hold the old peak for at most one more
++	 * decision window. At idle, release it on this sample.
++	 */
++	release_peak = bwmon_fast_decay(node);
++	if (release_peak && node->hyst_en && meas_mbps <= node->hyst_mbps / 2) {
++		if (meas_mbps <= node->idle_mbps)
++			node->hyst_en = 0;
++		else
++			node->hyst_en = min(node->hyst_en, 2UL);
++	}
+ 	if (node->hyst_en)
+ 		node->hyst_en--;
+ 
+@@ -750,7 +780,8 @@
+ 
+ 	adj_mbps = req_mbps + node->guard_band_mbps;
+ 
+-	if (adj_mbps > node->prev_ab) {
++	/* Keep the full measured request and guard band, without the old AB tail. */
++	if (adj_mbps > node->prev_ab || (release_peak && adj_mbps <= node->prev_ab / 2)) {
+ 		new_bw = adj_mbps;
+ 	} else {
+ 		new_bw = adj_mbps * node->decay_rate

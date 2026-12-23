@@ -705,6 +705,42 @@ def patch_prep_common():
         write(rel, s)
 
 
+def patch_build_soc():
+    """Patch the fresh SoC checkout and catch a silently dropped bwmon module."""
+    rel = "scripts/build_soc.sh"
+    s = read(rel)
+    anchor = 'python3 -I "$ROOT/scripts/soc_fix.py" "$S" "$C"\n'
+    patch = 'git -C "$S" apply "$ROOT/opt/bwmon-power.patch"\n'
+    if patch not in s:
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_soc.sh: soc_fix.py anchor count != 1")
+        s = s.replace(anchor, anchor + patch, 1)
+    anchor = 'exit $rc\n'
+    check = '''if [ "$rc" -eq 0 ] && [ -z "$(find "$S" -name bwmon.ko -size +0c -print -quit)" ]; then
+    echo "build_soc: bwmon.ko missing, check $LOG and $DROP" >&2
+    exit 1
+fi
+'''
+    if check not in s:
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_soc.sh: final exit anchor count != 1")
+        s = s.replace(anchor, check + anchor, 1)
+    write(rel, s)
+
+
+def patch_build_tp():
+    """Set the Adreno 830 idle timeout in both GPUVARS and the generated header."""
+    rel = "scripts/build_tp.sh"
+    s = read(rel)
+    anchor = '\t\tcase " $GPUOFF " in'
+    timeout = '\t\tif [ "$k" = CONFIG_QCOM_KGSL_IDLE_TIMEOUT ] && [ "$v" -gt 60 ]; then v=60; fi\n'
+    if timeout in s:
+        return
+    if s.count(anchor) != 1:
+        raise SystemExit("[opt] build_tp.sh: gpuconf filter anchor count != 1")
+    write(rel, s.replace(anchor, timeout + anchor, 1))
+
+
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
@@ -745,22 +781,39 @@ def patch_build_vendor():
             raise SystemExit("[opt] build_vendor.sh: 未找到 P2 prepare 锚点")
         s = s[:m2.start()] + m2.group(0).split('prepare')[0] + VENDOR_CACHE_P2 + s[m2.end():]
         print("[opt] build_vendor.sh: 注入 vendor-prep-cache（op13/op15 预处理缓存 + pass1 peach 跳过）")
+    # The upstream script tolerates missing optional modules, including WALT.
+    anchor = 'WSYMS=\n'
+    require_walt = '''if [ ! -s "$ROOT/out/waltmods/sched-walt.ko" ]; then
+    echo "build_vendor: sched-walt.ko missing, check $LOG/walt.txt" >&2
+    tail -30 "$LOG/walt.txt" >&2
+    exit 1
+fi
+'''
+    if require_walt not in s:
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_vendor.sh: WSYMS anchor count != 1")
+        s = s.replace(anchor, require_walt + anchor, 1)
     write(rel, s)
 
 
 def patch_build_walt():
-    """Inject native scx_switched_all() ownership gating into sched-walt and sched-penalty."""
+    """Apply the fork's WALT defaults and scheduler handoff hooks."""
     rel = "scripts/build_walt.sh"
     s = read(rel)
     changed = False
     w_anchor = 'python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"\n'
-    w_line = 'python3 -I "$ROOT/opt/walt_chaos_gate.py" "$W/walt"\n'
-    if w_line not in s:
+    w_lines = (
+        'python3 -I "$ROOT/opt/walt_chaos_gate.py" "$W/walt"\n',
+        'git -C "$ROOT" apply --directory=out/walt/walt "$ROOT/opt/walt-power.patch"\n',
+    )
+    for w_line in w_lines:
+        if w_line in s:
+            continue
         if s.count(w_anchor) != 1:
             raise SystemExit("[opt] build_walt.sh: walt_fix.py anchor count != 1")
         s = s.replace(w_anchor, w_anchor + w_line, 1)
         changed = True
-        print("[opt] build_walt.sh: 注入 opt/walt_chaos_gate.py（sched-walt 原生门控）")
+        print(f"[opt] build_walt.sh: {w_line.rstrip()}")
     p_anchor = 'python3 -I "$ROOT/scripts/vendor_fix618.py" "$P"\n'
     p_line = 'python3 -I "$ROOT/opt/walt_chaos_gate.py" --penalty "$P"\n'
     if p_line not in s:
@@ -905,6 +958,8 @@ if __name__ == "__main__":
     patch_build_gki()
     patch_prep_common()
     patch_perf_tune()
+    patch_build_soc()
+    patch_build_tp()
     patch_build_vendor()
     patch_vendor_kbuild()
     patch_build_walt()
