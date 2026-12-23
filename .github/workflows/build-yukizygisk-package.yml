@@ -98,6 +98,15 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "dev signing subkey: $sf"
 
+      - name: Remove development naming from package metadata
+        working-directory: src/yukizygisk
+        run: |
+          set -euo pipefail
+          sed -i 's/VERSION_NAME="${VERSION_NAME}-dev"/:/' build.sh
+          sed -i 's/YukiZygisk (Development)/YukiZygisk/g' build.sh
+          grep -q '|| :' build.sh
+          ! grep -q 'YukiZygisk (Development)' build.sh
+
       - name: Build Viola (dev profile) and public context
         working-directory: src/yukizygisk
         run: |
