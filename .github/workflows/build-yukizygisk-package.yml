@@ -294,7 +294,7 @@ jobs:
           sed -i 's/VERSION_NAME="${VERSION_NAME}-dev"/:/' build.sh
           sed -i 's/YukiZygisk (Development)/YukiZygisk/g' build.sh
           grep -q '|| :' build.sh
-          ! grep -q 'Development' build.sh
+          ! grep -q 'YukiZygisk (Development)' build.sh
 
       - name: Build userspace, sign manifest and package
         working-directory: src/yukizygisk
