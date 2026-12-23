@@ -494,6 +494,77 @@ FIXES = [
      "\t/* op13 fork: chaos-sensor: frame_group register (opt/vendor_fix.py) */\n"
      "\tWRITE_ONCE(chaos_vendor_frame_hint_fn, chaos_fbg_frame_hint);\n",
      "chaos-sensor: frame_group register"),
+    # ---- op13 fork: LTPO min fps'i SA/SM modlarında 1 Hz'e sabitle ----
+    # ColorOS HWC her karede CONNECTOR_PROP_ADFR_MIN_FPS ile 30/120 yazıp ADFR'yi 90/30'a geri
+    # çekiyor; mod geçişlerinde status_reset de sa_min_fps'i refresh_rate'e sıfırlıyor. SA/SM
+    # modlarının min-fps tablosunda 1 Hz var (120 SA, 90 SA, 60 SM); OA modunda yok, o yüzden
+    # yalnızca son tablo girişi <= 1 olan SA/SM modlarında 1'e sabitleniyor.
+    # 1) HWC'nin min_fps değerini prop_val içinde 1'e çevir (tablo 1 Hz destekliyorsa)
+    ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
+     "\t\t\tif (prop_val & OPLUS_ADFR_SA_MIN_FPS_MAGIC) {\n"
+     "\t\t\t\tif (display->panel->cur_mode->timing.refresh_rate == 144) {\n",
+     "\t\t\t/* op13 fork: pin ADFR min fps to 1 Hz in SA/SM modes (opt/vendor_fix.py) */\n"
+     "\t\t\tif ((display->panel->cur_mode->timing.h_skew == STANDARD_ADFR ||\n"
+     "\t\t\t     display->panel->cur_mode->timing.h_skew == STANDARD_MFR) &&\n"
+     "\t\t\t    display->panel->cur_mode->priv_info &&\n"
+     "\t\t\t    display->panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count &&\n"
+     "\t\t\t    display->panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table[\n"
+     "\t\t\t\tdisplay->panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count - 1] <= 1)\n"
+     "\t\t\t\tprop_val = (prop_val & ~0x7FULL) | 1;\n"
+     "\t\t\tif (prop_val & OPLUS_ADFR_SA_MIN_FPS_MAGIC) {\n"
+     "\t\t\t\tif (display->panel->cur_mode->timing.refresh_rate == 144) {\n",
+     "op13 fork: pin ADFR min fps to 1 Hz in SA/SM modes"),
+    # 2) status_reset (panel power on / timing switch) sonrasında 1 yaz ve gönderilmek üzere işaretle
+    ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
+     "\t\tp_oplus_adfr_params->sa_min_fps = refresh_rate;\n"
+     "\t\tp_oplus_adfr_params->sa_min_fps_updated = false;\n",
+     "\t\t/* op13 fork: keep ADFR min fps at 1 Hz after status reset in SA/SM modes (opt/vendor_fix.py) */\n"
+     "\t\tif (panel->cur_mode->priv_info &&\n"
+     "\t\t    panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count &&\n"
+     "\t\t    panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table[\n"
+     "\t\t\tpanel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count - 1] <= 1) {\n"
+     "\t\t\tp_oplus_adfr_params->sa_min_fps = 1;\n"
+     "\t\t\tp_oplus_adfr_params->sa_min_fps_updated = true;\n"
+     "\t\t} else {\n"
+     "\t\t\tp_oplus_adfr_params->sa_min_fps = refresh_rate;\n"
+     "\t\t\tp_oplus_adfr_params->sa_min_fps_updated = false;\n"
+     "\t\t}\n",
+     "op13 fork: keep ADFR min fps at 1 Hz after status reset in SA/SM modes"),
+    # ---- 1Hz pin, part 3: HWC property value is forced before the AUTO_IDLE branch too, so its
+    # sw_fps follows 1 instead of its 30/120 request (that branch goto end before the part-1 edit).
+    ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
+     "\tcase CONNECTOR_PROP_ADFR_MIN_FPS:\n"
+     "\t\t/* minfps maybe disappear after state change, so handle it early */\n"
+     "\t\tADFR_DEBUG(\"CONNECTOR_PROP_ADFR_MIN_FPS:0x%08llx\\n\", prop_val);\n\n"
+     "\t\tif (prop_val & OPLUS_ADFR_SA_MAGIC) {\n",
+     "\tcase CONNECTOR_PROP_ADFR_MIN_FPS:\n"
+     "\t\t/* minfps maybe disappear after state change, so handle it early */\n"
+     "\t\tADFR_DEBUG(\"CONNECTOR_PROP_ADFR_MIN_FPS:0x%08llx\\n\", prop_val);\n\n"
+     "\t\t/* op13 fork: force HWC min fps to 1 in SA/SM modes (opt/vendor_fix.py) */\n"
+     "\t\tif ((prop_val & OPLUS_ADFR_SA_MAGIC) &&\n"
+     "\t\t    (prop_val & OPLUS_ADFR_SA_MIN_FPS_MAGIC) &&\n"
+     "\t\t    (display->panel->cur_mode->timing.h_skew == STANDARD_ADFR ||\n"
+     "\t\t     display->panel->cur_mode->timing.h_skew == STANDARD_MFR) &&\n"
+     "\t\t    display->panel->cur_mode->priv_info &&\n"
+     "\t\t    display->panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count &&\n"
+     "\t\t    display->panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table[\n"
+     "\t\t\tdisplay->panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table_count - 1] <= 1)\n"
+     "\t\t\tprop_val = (prop_val & ~0x7FULL) | 1;\n\n"
+     "\t\tif (prop_val & OPLUS_ADFR_SA_MAGIC) {\n",
+     "op13 fork: force HWC min fps to 1 in SA/SM modes"),
+    # ---- 1Hz pin, part 4: every min_fps_update() passes min_fps_check(), including idle-mode exit
+    # (idle_off_min_fps = 20), sa_mode_restore (refresh_rate) and temperature recovery. Refuse any
+    # value above 1 when the mode's mapping table has 1 Hz, so no path can command 30/60/90/120.
+    ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
+     "\tADFR_DEBUG(\"min fps is %u after check\\n\", min_fps);\n",
+     "\t/* op13 fork: never raise the panel min fps above 1 when the mode has 1 Hz (opt/vendor_fix.py) */\n"
+     "\tif (((h_skew == STANDARD_ADFR) || (h_skew == STANDARD_MFR)) &&\n"
+     "\t    min_fps_mapping_table_count &&\n"
+     "\t    panel->cur_mode->priv_info->oplus_adfr_min_fps_mapping_table[\n"
+     "\t\tmin_fps_mapping_table_count - 1] <= 1)\n"
+     "\t\tmin_fps = 1;\n\n"
+     "\tADFR_DEBUG(\"min fps is %u after check\\n\", min_fps);\n",
+     "op13 fork: never raise the panel min fps above 1"),
     # ---- palazik be02c18 (JlANBA 6d4a847): IPA GSI start timeout GSI_ASSERT() (= BUG()) -> error ----
     # gsi_start_channel() holds gsi_ctx->mlock when the channel does not start in time; its callers
     # handle an error, so unlock and return the error instead of panicking.
