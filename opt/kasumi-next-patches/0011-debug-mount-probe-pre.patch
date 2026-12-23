@@ -1,0 +1,27 @@
+diff --git a/src/hooks/kasumi_proc_seq.c b/src/hooks/kasumi_proc_seq.c
+--- a/src/hooks/kasumi_proc_seq.c
++++ b/src/hooks/kasumi_proc_seq.c
+@@ -598,6 +598,11 @@
+ 		mount_hide = enabled && scope == KASUMI_POLICY_SCOPE_SPOOF &&
+ 			(features & KSM_FEATURE_MOUNT_HIDE) && kasumi_mount_projection_available() &&
+ 			!kasumi_seq_is_app_zygote();
++		if (!strcmp(current->group_leader->comm, "duck_mount_view"))
++			pr_info_ratelimited("KDBG2 begin uid=%u scope=%d en=%d hide=%d feat=%x proj=%d zyg=%d kind=%d\n",
++				(unsigned int)__kuid_val(task_uid(current)), scope, enabled, mount_hide,
++				features, kasumi_mount_projection_available(),
++				kasumi_seq_is_app_zygote(), state->kind);
+ 		normalize_groups = state->kind == KASUMI_SEQ_MOUNTINFO &&
+ 			!READ_ONCE(kasumi_seq_stopping) && kasumi_mount_groups_active();
+ 		fdinfo_projection = state->kind == KASUMI_SEQ_FDINFO && enabled &&
+@@ -915,6 +920,11 @@
+ 				(unsigned long)kasumi_single_release : (unsigned long)kasumi_seq_release;
+ 	}
+ 	kind = kasumi_seq_selected(file, &attached);
++	if (!strcmp(current->group_leader->comm, "duck_mount_view"))
++		pr_info_ratelimited("KDBG2 sel probe=%d uid=%u kind=%d att=%d scope=%d proj=%d en=%d feat=%x\n",
++			probe == &kasumi_seq_read_probe, (unsigned int)__kuid_val(task_uid(current)), kind, attached,
++			kasumi_policy_current_scope(), kasumi_mount_projection_active(),
++			kasumi_config_enabled(), kasumi_config_features());
+ 	if (kind == KASUMI_SEQ_NONE)
+ 		return 0;
+ 	if (!attached) {
