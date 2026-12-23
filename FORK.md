@@ -56,7 +56,7 @@
 
 - runner 标签 `[self-hosted, Linux, X64]`。所有编译固定 `-j6`（`JOBS=6`、`OP13_LTO_JOBS=6`），不能从 workflow 输入改。
 - 持久缓存都在仓库旁的 `k618-cache/`（`${{ github.workspace }}/../k618-cache`）：`ccache/`、`vendor-prep-cache/`、`ak3_cache/`、`avb_pack/`、`host-tools/`、`out-latest/`、`out-runs/`；`src/`、`ref_8550/`、`out/` 也跨 run 留在工作区里。
-- 新 runner 第一次（`mode=auto` 自动选 `full`）：`opt/setup_runner.sh` 会自动安装缺失依赖（LLVM 22、pahole 1.30、bindgen 0.72.1、Rust 1.95.0、build-essential 等 apt 包；需要 root 或免密 sudo），并把全部源码、模块、ccache 缓存好。之后 `auto` 自动走 `gki_only`（约 3 分钟）；要更新全部源码/模块时手选 `full`。
+- 新 runner 第一次（`mode=auto` 自动选 `full`）：`opt/setup_runner.sh` 会自动安装缺失依赖（LLVM 22、pahole 1.30、bindgen 0.72.1、Rust 1.91.1、build-essential 等 apt 包；需要 root 或免密 sudo），并把全部源码、模块、ccache 缓存好。之后 `auto` 自动走 `gki_only`（约 3 分钟）；要更新全部源码/模块时手选 `full`。
 
 ### 取镜像
 

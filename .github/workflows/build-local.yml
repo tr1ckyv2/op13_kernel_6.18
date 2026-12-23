@@ -118,7 +118,7 @@ jobs:
           echo "mode=$m" >> "$GITHUB_OUTPUT"
           echo "mode: ${{ inputs.mode }} -> $m"
 
-      - name: Runner 依赖自检与首次安装（LLVM 22 / pahole 1.30 / bindgen 0.72.1 / Rust 1.95.0）
+      - name: Runner 依赖自检与首次安装（LLVM 22 / pahole 1.30 / bindgen 0.72.1 / Rust 1.91.1）
         run: bash opt/setup_runner.sh
 
       - name: 热源码种子复用与环境预检

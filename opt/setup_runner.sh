@@ -2,8 +2,7 @@
 # opt/setup_runner.sh —— self-hosted Linux runner 依赖自检与首次安装（build-local.yml 调用）。
 # 已有工具就跳过；缺的 apt 包用 root 或免密 sudo 安装。没有 sudo 时，LLVM 22 用 apt.llvm.org 的
 # .deb 解包到 $K618_CACHE/host-tools/llvm22（不需要 root），并设好 LLVM_BIN/LIBCLANG_PATH/LD_LIBRARY_PATH。
-# pahole 1.30、bindgen 0.72.1 是 6.18 GKI 构建所需版本（上游 build.yml 同款）；Rust 用 1.95.0
-# （内置 LLVM 22.1.2，与 clang-22 对齐，内核 Rust 代码生成需要；含 arm64 gnu/musl 目标），
+# pahole 1.30、bindgen 0.72.1 与 Rust 1.91.1 是 6.18 GKI 构建所需版本（上游 build.yml 同款），
 # 装在 $K618_CACHE/host-tools 里跨 run 保留。
 set -euo pipefail
 
@@ -214,20 +213,15 @@ if [ ! -x "$T/bin/pahole" ]; then
     rm -rf "$K618_CACHE/tmp/dwarves"
 fi
 
-RUST_VERSION=1.95.0
-RUST_TARGETS="aarch64-unknown-linux-gnu aarch64-unknown-linux-musl"
-if ! command -v rustc >/dev/null 2>&1 || ! rustc --version | grep -q ' 1\.95\.0 '; then
+if ! command -v rustc >/dev/null 2>&1 || ! rustc --version | grep -q '1\.91\.1'; then
     if command -v rustup >/dev/null 2>&1; then
-        rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src --component rustfmt >/dev/null
-        rustup default "$RUST_VERSION" >/dev/null
+        rustup toolchain install 1.91.1 --profile minimal --component rust-src --component rustfmt >/dev/null
+        rustup default 1.91.1 >/dev/null
     else
-        curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION" --component rust-src --component rustfmt >/dev/null
+        curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.91.1 --component rust-src --component rustfmt >/dev/null
         if [ -n "${GITHUB_PATH:-}" ]; then echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; fi
     fi
     export PATH="$HOME/.cargo/bin:$PATH"
-fi
-if command -v rustup >/dev/null 2>&1; then
-    rustup target add --toolchain "$RUST_VERSION" $RUST_TARGETS >/dev/null
 fi
 
 if [ ! -x "$T/bin/bindgen" ]; then
