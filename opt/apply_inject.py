@@ -324,7 +324,7 @@ else
 '''
 
 VENDOR_CACHE_TAIL = r'''	# fork 自己的 vendor 源码修复（opt/vendor_fix.py）：prepare 之后、存缓存之前，缓存里的树已带上
-	python3 -I "$ROOT/opt/vendor_fix.py" "$P1/tree"
+	python3 -I "$ROOT/opt/vendor_fix.py" --if-present "$P1/tree"
 	if [ -n "$VK1" ]; then
 		vp_save "$P1" "op13-$VK1"
 	fi
