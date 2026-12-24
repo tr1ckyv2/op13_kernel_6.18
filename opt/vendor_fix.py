@@ -1,274 +1,180 @@
 #!/usr/bin/env python3
-"""Fork 专属 vendor 驱动源码修复（Rust ashmem 兼容、chaos 原生所有权门控与传感器桥接；幂等）。"""
+"""Fork 专属 vendor 驱动源码修复（Rust ashmem 兼容、chaos 原生门控与传感器桥接；幂等）。"""
 import os
 import pathlib
 import sys
 
 args = sys.argv[1:]
-IF_PRESENT = False
-ONLY = None	# --only <text>: just the fixes whose file pattern contains it (the op15 tree: its Wi-Fi only)
+IF_PRESENT, ONLY = False, None
 while args and args[0].startswith("--"):
     if args[0] == "--if-present":
-        IF_PRESENT = True
-        args = args[1:]
+        IF_PRESENT, args = True, args[1:]
     elif args[0] == "--only":
-        ONLY = args[1]
-        args = args[2:]
+        ONLY, args = args[1], args[2:]
     else:
         sys.exit(f"vendor_fix: unknown option {args[0]}")
 T = os.path.abspath(args[0])
 
-# (文件 glob, 旧文本, 新文本, 已修标记)
+
+def _ins(p, head, tail, mid, done): return (p, head + tail, head + mid + tail, done)
+def _gate(p, head, tail, tag, ret="return;", post=""):
+    mark = f"chaos-gate: {tag}"
+    return _ins(p, head, tail, f"\t/* op13 fork: {mark} (opt/vendor_fix.py) */\n\tif (scx_enabled())\n\t\t{ret}\n{post}", mark)
+
+
+_KGSL = "**/graphics-kernel/governor_msm_adreno_tz.c"
+_LOCK = "**/synchronize/sched_assist_locking.c"
+_CB = "**/cpufreq_bouncing/cpufreq_bouncing.c"
+_FG = "**/frame_boost/frame_group.c"
+_CFBT = "**/frame_boost/cfbt_boost.c"
+_SAB = "**/sched_assist/sa_balance.c"
+_SAF = "**/sched_assist/sa_fair.c"
+_SA = "**/sched_assist/sched_assist.c"
+_ADSP = "**/v2/charger_ic/oplus_hal_adsp.c"
+
+_KGSL_COND = (
+    "static_branch_unlikely(&__scx_enabled) &&\n"
+    "\t    (READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_KGSL) &&\n"
+    "\t    ktime_get_ns() < READ_ONCE(chaos_soc_ctrl.gpu_boost_until_ns)"
+)
+_CB_INIT_BODY = (
+    "static int __init cb_init(void)\n{\n\tint ret = 0;\n\n\tinit_complete = false;\n"
+    "\tret = cpufreq_register_notifier(&cpufreq_bouncing_register_notifier,\n\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
+    "\tif (ret) {\n\t\tpr_info(\"cpufreq_bouncing register failed!\\n\");\n\t\treturn -EINVAL;\n\t}\n"
+)
+_CB_INIT_END = "\tpr_info(\"cpufreq bouncing init\\n\");\n\n\treturn 0;\n}\n\nstatic void __exit cb_exit(void)\n{\n\tinit_complete = false;\n"
+_CB_EXIT_END = "\tcpufreq_unregister_notifier(&cpufreq_bouncing_register_notifier,\n\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n\tpr_info(\"cpufreq bouncing exit\\n\");\n}\n"
+
+_FG_DEF_UPD = (
+    "\trcu_read_lock();\n"
+    "\tif (need_update_prev_freq) {\n\t\trq = cpu_rq(prev_cpu);\n\t\tif (fbg_hook.update_freq)\n"
+    "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n\t\telse\n"
+    "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n\t}\n\n"
+    "\tif (need_update_next_freq) {\n\t\trq = cpu_rq(next_cpu);\n\t\tif (fbg_hook.update_freq)\n"
+    "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n\t\telse\n"
+    "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n\t}\n"
+    "\trcu_read_unlock();\n"
+)
+_FG_SF_BODY = (
+    "\t\trq = task_rq(tsk);\n\t\tif (fbg_hook.update_freq)\n"
+    "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n\t\telse\n"
+    "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n\t}\n"
+)
+_ADSP_CHECK = (
+    "\t\tif (validate_message(bcdev, resp_msg, len) &&\n"
+    "\t\t    resp_msg->property_id < pst->prop_count) {\n"
+    "\t\t\tpst->prop[resp_msg->property_id] = "
+)
+
 FIXES = [
-    # 6.18 Rust ashmem 不再是 C struct ashmem_area，跳过两处裸解引用防 Panic
+    # Adreno 830 governor_msm_adreno_tz
+    _ins(_KGSL, '#include "msm_adreno_devfreq.h"\n', "",
+         "#include <linux/ktime.h>\n#include <linux/static_key.h>\n#include <linux/chaos_soc.h>\n"
+         "/* op13 fork: chaos-soc kgsl header (opt/vendor_fix.py) */\n"
+         "extern struct static_key_false __scx_enabled;\n",
+         "chaos-soc kgsl header"),
+    _ins(_KGSL, "",
+         "\tif ((stats->total_time == 0) ||\n\t\t(priv->bin.total_time < FLOOR) ||\n"
+         "\t\t(unsigned int) priv->bin.busy_time < MIN_BUSY) {\n\t\treturn 0;\n\t}\n",
+         "\t/* op13 fork: chaos-soc kgsl lookahead (opt/vendor_fix.py) */\n"
+         f"\tif ({_KGSL_COND}) {{\n"
+         "\t\tu32 step = READ_ONCE(chaos_soc_ctrl.gpu_min_boost);\n"
+         "\t\tint cur_lv = devfreq_get_freq_level(devfreq, stats->current_frequency);\n"
+         "\t\tif (step && cur_lv > 0) {\n"
+         "\t\t\tint dst_lv = max(0, cur_lv - (int)step);\n"
+         "\t\t\t*freq = devfreq->profile->freq_table[dst_lv];\n"
+         "\t\t\tatomic64_inc(&chaos_soc_ctrl.kgsl_boosts);\n\t\t\treturn 0;\n\t\t}\n\t}\n",
+         "chaos-soc kgsl lookahead"),
+    _ins(_KGSL, "",
+         "\tif (val) {\n\t\tlevel += val;\n\t\tlevel = max(level, 0);\n"
+         "\t\tlevel = min_t(int, level, devfreq->profile->max_state - 1);\n\t}\n",
+         "\t/* op13 fork: chaos-soc kgsl hold (opt/vendor_fix.py) */\n"
+         f"\tif (val > 0 && {_KGSL_COND}) {{\n\t\tval = 0;\n\t\tatomic64_inc(&chaos_soc_ctrl.kgsl_boosts);\n\t}}\n",
+         "chaos-soc kgsl hold"),
+    # sched_assist_locking
+    _ins(_LOCK, "#include <trace/hooks/sched.h>\n", "",
+         "#include <linux/static_key.h>\n\n"
+         "/* op13 fork: chaos-gate: sched_assist_locking header (opt/vendor_fix.py) */\n"
+         "extern struct static_key_false __scx_enabled;\n",
+         "chaos-gate: sched_assist_locking header"),
+    _ins(_LOCK,
+         "static void update_locking_time(unsigned long time, bool in_cs)\n{\n\tstruct oplus_task_struct *ots;\n", "",
+         "\n\t/* op13 fork: chaos-gate: sched_assist_locking time (opt/vendor_fix.py) */\n"
+         "\tif (static_branch_unlikely(&__scx_enabled))\n\t\treturn;\n",
+         "chaos-gate: sched_assist_locking time"),
+    # 6.18 Rust ashmem private_data guard
     ("**/mm_osvelte/lowmem-dbg.c",
-     "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n"
-     "{\n"
-     "\tstruct files_acct *acct = (struct files_acct*)p;\n"
-     "\tstruct ashmem_area *asma;\n"
-     "\n"
-     "\tif (!file || !file->private_data || !is_ashmem_file(file))\n"
-     "\t\treturn 0;\n"
-     "\n"
-     "\tasma = file->private_data;\n"
-     "\tif (!asma->size || !asma->file)\n"
-     "\t\treturn 0;\n"
-     "\n"
-     "\tif (acct->show) {\n"
-     "\t\tosvelte_info(\"inode: %8ld sz: %8zu name: %s\",\n"
+     "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n{\n"
+     "\tstruct files_acct *acct = (struct files_acct*)p;\n\tstruct ashmem_area *asma;\n\n"
+     "\tif (!file || !file->private_data || !is_ashmem_file(file))\n\t\treturn 0;\n\n"
+     "\tasma = file->private_data;\n\tif (!asma->size || !asma->file)\n\t\treturn 0;\n\n"
+     "\tif (acct->show) {\n\t\tosvelte_info(\"inode: %8ld sz: %8zu name: %s\",\n"
      "\t\t\t     file_inode(asma->file)->i_ino, asma->size / SZ_1K,\n"
      "\t\t\t     asma->name[ASHMEM_NAME_PREFIX_LEN] != '\\0' ?\n"
-     "\t\t\t     asma->name + ASHMEM_NAME_PREFIX_LEN : ASHMEM_NAME_DEF);\n"
-     "\t\treturn 0;\n"
-     "\t}\n"
-     "\n"
-     "\tacct->sz += asma->size;\n"
-     "\treturn 0;\n"
-     "}\n",
-     "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n"
-     "{\n"
+     "\t\t\t     asma->name + ASHMEM_NAME_PREFIX_LEN : ASHMEM_NAME_DEF);\n\t\treturn 0;\n\t}\n\n"
+     "\tacct->sz += asma->size;\n\treturn 0;\n}\n",
+     "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n{\n"
      "\t/* op13 fork: 6.18 Rust ashmem private_data is not C struct ashmem_area (opt/vendor_fix.py) */\n"
-     "\treturn 0;\n"
-     "}\n",
+     "\treturn 0;\n}\n",
      "op13 fork: 6.18 Rust ashmem private_data"),
     ("**/mm_osvelte/proc-memstat.c",
-     "#ifdef CONFIG_ASHMEM\n"
-     "\tif (is_ashmem_file(file)) {\n"
-     "\t\tstruct ashmem_area *ashmem_data = file->private_data;\n"
-     "\n"
+     "#ifdef CONFIG_ASHMEM\n\tif (is_ashmem_file(file)) {\n"
+     "\t\tstruct ashmem_area *ashmem_data = file->private_data;\n\n"
      "\t\tif (ashmem_data->file && ashmem_data->size)\n"
-     "\t\t\tms->ashmem += SIZE_TO_PAGES(ashmem_data->size);\n"
-     "\t\treturn 0;\n"
-     "\t}\n"
-     "#endif /* CONFIG_ASHMEM */\n",
-     "#ifdef CONFIG_ASHMEM\n"
-     "\tif (is_ashmem_file(file)) {\n"
+     "\t\t\tms->ashmem += SIZE_TO_PAGES(ashmem_data->size);\n\t\treturn 0;\n\t}\n#endif /* CONFIG_ASHMEM */\n",
+     "#ifdef CONFIG_ASHMEM\n\tif (is_ashmem_file(file)) {\n"
      "\t\t/* op13 fork: 6.18 Rust ashmem private_data is not C struct ashmem_area (opt/vendor_fix.py) */\n"
-     "\t\treturn 0;\n"
-     "\t}\n"
-     "#endif /* CONFIG_ASHMEM */\n",
+     "\t\treturn 0;\n\t}\n#endif /* CONFIG_ASHMEM */\n",
      "op13 fork: 6.18 Rust ashmem private_data"),
-    # chaos 原生所有权门控（WALT 下为单条 NOP）
-    ("**/cpufreq_bouncing/cpufreq_bouncing.c",
-     "#include <linux/cpufreq_bouncing.h>\n",
-     "#include <linux/cpufreq_bouncing.h>\n"
-     "#include <linux/static_key.h>\n"
-     "#include <trace/hooks/sched.h>\n"
-     "\n"
-     "/* op13 fork: chaos-gate: cpufreq_bouncing header (opt/vendor_fix.py) */\n"
-     "extern struct static_key_false __scx_enabled;\n"
-     "static __always_inline bool chaos_scx_owns_all(void)\n"
-     "{\n"
-     "\treturn static_branch_unlikely(&__scx_enabled);\n"
-     "}\n",
-     "chaos-gate: cpufreq_bouncing header"),
-    ("**/cpufreq_bouncing/cpufreq_bouncing.c",
-     "\tif (unlikely(!cb))\n"
-     "\t\treturn;\n"
-     "\n"
-     "\t/* check isolated status */\n",
-     "\tif (unlikely(!cb))\n"
-     "\t\treturn;\n"
-     "\n"
-     "\t/* op13 fork: chaos-gate: cpufreq_bouncing cb_update (opt/vendor_fix.py) */\n"
-     "\tif (chaos_scx_owns_all()) {\n"
-     "\t\tcb->acc = 0;\n"
-     "\t\tcb->cur_level = cb->max_level;\n"
-     "\t\tcb->last_ts = time;\n"
-     "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)\n"
-     "\t\tif (freq_qos_check &&\n"
-     "\t\t    cb->qos_req.pnode.prio != FREQ_QOS_MAX_DEFAULT_VALUE &&\n"
-     "\t\t    likely(cb_qos_wq))\n"
-     "\t\t\tqueue_work(cb_qos_wq, &cb->qos_work);\n"
-     "#endif\n"
-     "\t\treturn;\n"
-     "\t}\n"
-     "\n"
-     "\t/* check isolated status */\n",
-     "chaos-gate: cpufreq_bouncing cb_update"),
-    ("**/cpufreq_bouncing/cpufreq_bouncing.c",
-     "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CEILING_FREE)\n"
-     "\tif (atomic_read(&is_cb_ceiling_free))\n"
-     "\t\ttarget = FREQ_QOS_MAX_DEFAULT_VALUE;\n"
-     "#endif\n"
-     "\n"
-     "\tif (freq_qos_update_request(&cb->qos_req, target) < 0)\n",
-     "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CEILING_FREE)\n"
-     "\tif (atomic_read(&is_cb_ceiling_free))\n"
-     "\t\ttarget = FREQ_QOS_MAX_DEFAULT_VALUE;\n"
-     "#endif\n"
-     "\t/* op13 fork: chaos-gate: cpufreq_bouncing qos_work (opt/vendor_fix.py) */\n"
-     "\tif (chaos_scx_owns_all())\n"
-     "\t\ttarget = FREQ_QOS_MAX_DEFAULT_VALUE;\n"
-     "\n"
-     "\tif (freq_qos_update_request(&cb->qos_req, target) < 0)\n",
-     "chaos-gate: cpufreq_bouncing qos_work"),
-    ("**/cpufreq_bouncing/cpufreq_bouncing.c",
-     "static int __init cb_init(void)\n"
-     "{\n"
-     "\tint ret = 0;\n"
-     "\n"
-     "\tinit_complete = false;\n"
-     "\tret = cpufreq_register_notifier(&cpufreq_bouncing_register_notifier,\n"
-     "\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
-     "\tif (ret) {\n"
-     "\t\tpr_info(\"cpufreq_bouncing register failed!\\n\");\n"
-     "\t\treturn -EINVAL;\n"
-     "\t}\n"
-     "\tpr_info(\"cpufreq bouncing init\\n\");\n"
-     "\n"
-     "\treturn 0;\n"
-     "}\n"
-     "\n"
-     "static void __exit cb_exit(void)\n"
-     "{\n"
-     "\tinit_complete = false;\n"
-     "\tcpufreq_unregister_notifier(&cpufreq_bouncing_register_notifier,\n"
-     "\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
-     "\tpr_info(\"cpufreq bouncing exit\\n\");\n"
-     "}\n",
+    # cpufreq_bouncing
+    _ins(_CB, "#include <linux/cpufreq_bouncing.h>\n", "",
+         "#include <linux/static_key.h>\n#include <trace/hooks/sched.h>\n\n"
+         "/* op13 fork: chaos-gate: cpufreq_bouncing header (opt/vendor_fix.py) */\n"
+         "extern struct static_key_false __scx_enabled;\n"
+         "static __always_inline bool chaos_scx_owns_all(void)\n{\n"
+         "\treturn static_branch_unlikely(&__scx_enabled);\n}\n",
+         "chaos-gate: cpufreq_bouncing header"),
+    _ins(_CB, "\tif (unlikely(!cb))\n\t\treturn;\n\n", "\t/* check isolated status */\n",
+         "\t/* op13 fork: chaos-gate: cpufreq_bouncing cb_update (opt/vendor_fix.py) */\n"
+         "\tif (chaos_scx_owns_all()) {\n\t\tcb->acc = 0;\n\t\tcb->cur_level = cb->max_level;\n\t\tcb->last_ts = time;\n"
+         "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)\n"
+         "\t\tif (freq_qos_check &&\n\t\t    cb->qos_req.pnode.prio != FREQ_QOS_MAX_DEFAULT_VALUE &&\n"
+         "\t\t    likely(cb_qos_wq))\n\t\t\tqueue_work(cb_qos_wq, &cb->qos_work);\n#endif\n"
+         "\t\treturn;\n\t}\n\n",
+         "chaos-gate: cpufreq_bouncing cb_update"),
+    _ins(_CB,
+         "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CEILING_FREE)\n\tif (atomic_read(&is_cb_ceiling_free))\n"
+         "\t\ttarget = FREQ_QOS_MAX_DEFAULT_VALUE;\n#endif\n",
+         "\n\tif (freq_qos_update_request(&cb->qos_req, target) < 0)\n",
+         "\t/* op13 fork: chaos-gate: cpufreq_bouncing qos_work (opt/vendor_fix.py) */\n"
+         "\tif (chaos_scx_owns_all())\n\t\ttarget = FREQ_QOS_MAX_DEFAULT_VALUE;\n",
+         "chaos-gate: cpufreq_bouncing qos_work"),
+    (_CB, _CB_INIT_BODY + _CB_INIT_END + _CB_EXIT_END,
      "/* op13 fork: chaos-gate: cpufreq_bouncing scx hook (opt/vendor_fix.py) */\n"
-     "static void cb_scx_enabled_cb(void *unused, int enabled)\n"
-     "{\n"
-     "\tint i;\n"
-     "\n"
-     "\tif (!enabled || !init_complete)\n"
-     "\t\treturn;\n"
-     "\n"
+     "static void cb_scx_enabled_cb(void *unused, int enabled)\n{\n\tint i;\n\n"
+     "\tif (!enabled || !init_complete)\n\t\treturn;\n\n"
      "\tfor (i = 0; i < min(NR_CLUS_MAX, cb_pol_idx); ++i) {\n"
-     "\t\tstruct cpufreq_bouncing *cb = &cb_stuff[i];\n"
-     "\n"
-     "\t\tif (!cb->ctl_inited)\n"
-     "\t\t\tcontinue;\n"
-     "\t\tcb->acc = 0;\n"
-     "\t\tcb->cur_level = cb->max_level;\n"
+     "\t\tstruct cpufreq_bouncing *cb = &cb_stuff[i];\n\n"
+     "\t\tif (!cb->ctl_inited)\n\t\t\tcontinue;\n\t\tcb->acc = 0;\n\t\tcb->cur_level = cb->max_level;\n"
      "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)\n"
      "\t\tif (cb->qos_req.pnode.prio != FREQ_QOS_MAX_DEFAULT_VALUE &&\n"
-     "\t\t    likely(cb_qos_wq))\n"
-     "\t\t\tqueue_work(cb_qos_wq, &cb->qos_work);\n"
-     "#endif\n"
-     "\t}\n"
-     "}\n"
-     "\n"
-     "static int __init cb_init(void)\n"
-     "{\n"
-     "\tint ret = 0;\n"
-     "\n"
-     "\tinit_complete = false;\n"
-     "\tret = cpufreq_register_notifier(&cpufreq_bouncing_register_notifier,\n"
-     "\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
-     "\tif (ret) {\n"
-     "\t\tpr_info(\"cpufreq_bouncing register failed!\\n\");\n"
-     "\t\treturn -EINVAL;\n"
-     "\t}\n"
-     "\tregister_trace_android_vh_scx_enabled(cb_scx_enabled_cb, NULL);\n"
-     "\tpr_info(\"cpufreq bouncing init\\n\");\n"
-     "\n"
-     "\treturn 0;\n"
-     "}\n"
-     "\n"
-     "static void __exit cb_exit(void)\n"
-     "{\n"
-     "\tinit_complete = false;\n"
-     "\tunregister_trace_android_vh_scx_enabled(cb_scx_enabled_cb, NULL);\n"
-     "\tcpufreq_unregister_notifier(&cpufreq_bouncing_register_notifier,\n"
-     "\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
-     "\tpr_info(\"cpufreq bouncing exit\\n\");\n"
-     "}\n",
+     "\t\t    likely(cb_qos_wq))\n\t\t\tqueue_work(cb_qos_wq, &cb->qos_work);\n#endif\n\t}\n}\n\n"
+     + _CB_INIT_BODY + "\tregister_trace_android_vh_scx_enabled(cb_scx_enabled_cb, NULL);\n"
+     + _CB_INIT_END + "\tunregister_trace_android_vh_scx_enabled(cb_scx_enabled_cb, NULL);\n" + _CB_EXIT_END,
      "chaos-gate: cpufreq_bouncing scx hook"),
-    # 2) frame_boost/frame_group.c: 保留 policy_util / preferred_cluster 语义更新，跳过所有调频执行器
-    ("**/frame_boost/frame_group.c",
-     "\tint sf_freq_gpu = 0, sf_freq_nongpu = 0, sf_migr_gpu = 0, sf_migr_nongpu = 0;\n"
-     "\n"
-     "\tif (!__frame_boost_enabled())\n"
-     "\t\treturn false;\n"
-     "\n"
-     "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_CFBT)\n",
-     "\tint sf_freq_gpu = 0, sf_freq_nongpu = 0, sf_migr_gpu = 0, sf_migr_nongpu = 0;\n"
-     "\n"
-     "\tif (!__frame_boost_enabled())\n"
-     "\t\treturn false;\n"
-     "\t/* op13 fork: chaos-gate: frame_group policy_util (opt/vendor_fix.py) */\n"
-     "\tif (scx_enabled())\n"
-     "\t\treturn false;\n"
-     "\n"
-     "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_CFBT)\n",
-     "chaos-gate: frame_group policy_util"),
-    ("**/frame_boost/frame_group.c",
-     "\trcu_read_lock();\n"
-     "\tif (need_update_prev_freq) {\n"
-     "\t\trq = cpu_rq(prev_cpu);\n"
-     "\t\tif (fbg_hook.update_freq)\n"
-     "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
-     "\t\telse\n"
-     "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
-     "\t}\n"
-     "\n"
-     "\tif (need_update_next_freq) {\n"
-     "\t\trq = cpu_rq(next_cpu);\n"
-     "\t\tif (fbg_hook.update_freq)\n"
-     "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
-     "\t\telse\n"
-     "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
-     "\t}\n"
-     "\trcu_read_unlock();\n",
-     "\t/* op13 fork: chaos-gate: frame_group def_update (opt/vendor_fix.py) */\n"
-     "\tif (!scx_enabled()) {\n"
-     "\t\trcu_read_lock();\n"
-     "\t\tif (need_update_prev_freq) {\n"
-     "\t\t\trq = cpu_rq(prev_cpu);\n"
-     "\t\t\tif (fbg_hook.update_freq)\n"
-     "\t\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
-     "\t\t\telse\n"
-     "\t\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
-     "\t\t}\n"
-     "\n"
-     "\t\tif (need_update_next_freq) {\n"
-     "\t\t\trq = cpu_rq(next_cpu);\n"
-     "\t\t\tif (fbg_hook.update_freq)\n"
-     "\t\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
-     "\t\t\telse\n"
-     "\t\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
-     "\t\t}\n"
-     "\t\trcu_read_unlock();\n"
-     "\t}\n",
+    # frame_boost/frame_group.c
+    _gate(_FG,
+          "\tint sf_freq_gpu = 0, sf_freq_nongpu = 0, sf_migr_gpu = 0, sf_migr_nongpu = 0;\n\n"
+          "\tif (!__frame_boost_enabled())\n\t\treturn false;\n",
+          "\n#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_CFBT)\n",
+          "frame_group policy_util", ret="return false;"),
+    (_FG, _FG_DEF_UPD,
+     "\t/* op13 fork: chaos-gate: frame_group def_update (opt/vendor_fix.py) */\n\tif (!scx_enabled()) {\n"
+     + "".join("\t" + ln if ln != "\n" else ln for ln in _FG_DEF_UPD.splitlines(True)) + "\t}\n",
      "chaos-gate: frame_group def_update"),
-    ("**/frame_boost/frame_group.c",
-     "\tif (need_update) {\n"
-     "\t\trq = task_rq(tsk);\n"
-     "\t\tif (fbg_hook.update_freq)\n"
-     "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
-     "\t\telse\n"
-     "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
-     "\t}\n",
+    (_FG, "\tif (need_update) {\n" + _FG_SF_BODY,
      "\t/* op13 fork: chaos-gate: frame_group sf_update (opt/vendor_fix.py) */\n"
-     "\tif (need_update && !scx_enabled()) {\n"
-     "\t\trq = task_rq(tsk);\n"
-     "\t\tif (fbg_hook.update_freq)\n"
-     "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
-     "\t\telse\n"
-     "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
-     "\t}\n",
+     "\tif (need_update && !scx_enabled()) {\n" + _FG_SF_BODY,
      "chaos-gate: frame_group sf_update"),
     ("**/frame_boost/frame_group.c",
      "\traw_spin_unlock_irqrestore(&grp->lock, flags);\n"
@@ -637,16 +543,9 @@ LOOSE_FIXES = [
      "op13 fork: smcinvoke log spam"),
 ]
 
-RL_MARK = "/* op13 fork: rate-limited (opt/vendor_fix.py) */"
-RL_COND = ("({ static struct ratelimit_state op13_rs = RATELIMIT_STATE_INIT_FLAGS(op13_rs, 60 * HZ, 3, "
-           "RATELIMIT_MSG_ON_RELEASE); __ratelimit(&op13_rs); })")
-RL_WRAP = []
-
 
 def stmt_end(t, i):
-    """index just past the ';' that ends the call statement starting at t[i] (parentheses and literals aware)"""
-    j = t.index("(", i)
-    depth, k = 0, j
+    k, depth = t.index("(", i), 0
     while k < len(t):
         c = t[k]
         if c in "\"'":
@@ -670,10 +569,8 @@ def stmt_end(t, i):
 
 def files(pattern):
     if pattern.startswith("**/"):
-        # by the end of the full path, the tree's own directory included: build_extra's copy of
-        # touchpanel/synaptics_hbp is <W>/synaptics_hbp, whose files sit right in the tree passed
         tail = "/" + pattern[3:]
-        paths = sorted(pathlib.Path(dp, fn) for dp, _dn, fns in os.walk(T) for fn in fns
+        paths = sorted(pathlib.Path(dp, fn) for dp, _, fns in os.walk(T) for fn in fns
                        if os.path.join(dp, fn).endswith(tail))
         paths = [p for p in paths if p.is_file() and not p.is_symlink()]
     else:
@@ -684,40 +581,17 @@ def files(pattern):
 
 
 n = 0
-for pattern, call in RL_WRAP:
-    if ONLY and ONLY not in pattern:
-        continue
-    for p in files(pattern):
-        rel = p.relative_to(T)
-        t = p.read_text(encoding="utf-8", errors="surrogateescape")
-        if f"{RL_MARK} {call}" in t:
-            continue
-        if t.count(call) != 1:
-            sys.exit(f"vendor_fix: {rel}: call found {t.count(call)} times: {call[:70]!r}")
-        i = t.index(call)
-        e = stmt_end(t, i)
-        # the marker sits right before the call: "<RL_MARK> <call>" is how a patched file is recognised
-        t = t[:i] + f"{{ if ({RL_COND}) {RL_MARK} " + t[i:e] + " }" + t[e:]
-        with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
-            f.write(t)
-        print(f"vendor_fix: {rel}: rate-limited {call[:40]}")
-        n += 1
-
 for pattern, old, new, done in FIXES:
     if ONLY and ONLY not in pattern:
         continue
-    paths = files(pattern)
-    if not paths:
-        continue
-    for p in paths:
+    for p in files(pattern):
         rel = p.relative_to(T)
         t = p.read_text(encoding="utf-8", errors="surrogateescape")
         if done in t:
             continue
         if t.count(old) != 1:
             sys.exit(f"vendor_fix: {rel}: anchor found {t.count(old)} times: {old.strip()[:70]!r}")
-        with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
-            f.write(t.replace(old, new, 1))
+        p.write_text(t.replace(old, new, 1), encoding="utf-8", errors="surrogateescape")
         print(f"vendor_fix: {rel}")
         n += 1
 

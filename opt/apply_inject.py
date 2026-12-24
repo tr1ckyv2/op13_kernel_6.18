@@ -28,13 +28,12 @@ CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
 """
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
-if len(sys.argv) == 3 and sys.argv[1] == "--fetch-only":
-    root = pathlib.Path(sys.argv[2]).resolve()
-else:
-    root = pathlib.Path(sys.argv[1]).resolve()
+FETCH_ONLY = len(sys.argv) == 3 and sys.argv[1] == "--fetch-only"
+root = pathlib.Path(sys.argv[2 if FETCH_ONLY else 1]).resolve()
 
 PARALLEL_STRIP_BLOCK = r'''# op13: parallel strip+sign（xargs -P，任一失败整体非零）
 {
@@ -91,7 +90,8 @@ FGP_URL=https://github.com/aerath-stuff/fgetpriority.git
 FGP_SRC=$ROOT/src/fgetpriority/kernel
 if [ ! -f "$FGP_SRC/Kconfig" ]; then
 	if [ -d "$ROOT/src/fgetpriority/.git" ]; then
-		git -C "$ROOT/src/fgetpriority" fetch -q --depth 1 --no-tags origin master
+		git -C "$ROOT/src/fgetpriority" fetch -q --depth 1 --no-tags --negotiation-tip=HEAD origin master \
+			|| git -C "$ROOT/src/fgetpriority" fetch -q --depth 1 --no-tags origin master
 		git -C "$ROOT/src/fgetpriority" -c advice.detachedHead=false checkout -q FETCH_HEAD
 	else
 		mkdir -p "$ROOT/src"
@@ -117,7 +117,11 @@ CONFIG_FORK = r'''# ---- op13 fork: opt/gki.conf 开关（opt/apply.sh 注入；
 OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # memcomp（workflow 的 memcomp 输入）：opt/memcomp/gki.conf 一起生效、一起核对
 OP13_FORK_CONF=("$OP13_ROOT/opt/gki.conf")
-[ "${OP13_MEMCOMP:-0}" = 1 ] && OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
+if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
+	OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
+else
+	printf -- '-e BLK_DEV_RUST_ZRAM\n' > "$O/../rzram-gki.conf"; OP13_FORK_CONF+=("$O/../rzram-gki.conf")
+fi
 # LTO 模式（workflow 的 lto 输入：thin / full / none，默认 thin）
 # full 模式下全程序跨文件内联（叠加 PGO）会让个别独立 kthread（如 f2fs issue_checkpoint_thread，
 # 栈帧 2128 B）略超默认 2048 B；arm64 内核栈为 16 KB，与上游 perf_tune.py 对外置模块一致放宽到 3072 B。
@@ -415,18 +419,13 @@ else
 fi
 '''
 
-DROPPED_BLOCK = '''# ---- op13 fork: opt/mods-drop.txt 模块裁剪（opt/apply.sh 注入；并入上游的 DROP 列表）----
-OP13_MODS_DROP="__DROP__"
-_op13_saved=0
-for d in $OP13_MODS_DROP; do
-    [ -e "$K/$d.ko" ] || continue
-    _op13_sz=$(stat -c %s "$K/$d.ko")
-    _op13_saved=$((_op13_saved + _op13_sz))
-    echo "build_bootimg: opt 裁剪 $d.ko ($_op13_sz B)"
-done
-echo "build_bootimg: opt 裁剪合计 ${_op13_saved} B"
-DROP="$DROP $OP13_MODS_DROP"
-'''
+DROPPED_BLOCK = (
+    "# ---- op13 fork: opt/mods-drop.txt 模块裁剪（opt/apply.sh 注入；并入上游的 DROP 列表）----\n"
+    'OP13_MODS_DROP="__DROP__"\n_op13_saved=0\nfor d in $OP13_MODS_DROP; do\n'
+    '    [ -e "$K/$d.ko" ] || continue\n    _op13_sz=$(stat -c %s "$K/$d.ko")\n'
+    '    _op13_saved=$((_op13_saved + _op13_sz))\n    echo "build_bootimg: opt 裁剪 $d.ko ($_op13_sz B)"\ndone\n'
+    'echo "build_bootimg: opt 裁剪合计 ${_op13_saved} B"\nDROP="$DROP $OP13_MODS_DROP"\n'
+)
 
 TS_ENV_BLOCK = r'''# op13 fork: freeze KBUILD_BUILD_TIMESTAMP across scripts in one build (opt/apply_inject.py)
 # An explicit caller value is kept.  Otherwise reuse out/.build_timestamp (one file shared
@@ -441,7 +440,10 @@ if [ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]; then
 		printf '%s\n' "$KBUILD_BUILD_TIMESTAMP" > "$_OP13_TS_FILE"
 	fi
 fi
-export KBUILD_BUILD_TIMESTAMP'''
+export KBUILD_BUILD_TIMESTAMP
+if [ -z "${OP13_SYM_ORDER:-}" ] && [ -f "$ROOT/opt/pgo/hot_syms.order" ]; then
+	export OP13_SYM_ORDER="$ROOT/opt/pgo/hot_syms.order"
+fi'''
 
 BUILD_GKI_TS_AFTER = r'''# op13 fork: refresh one KBUILD_BUILD_TIMESTAMP for this GKI build (opt/apply_inject.py)
 if [ -n "$_OP13_TS_OVERRIDE" ]; then
@@ -461,7 +463,7 @@ CONFIG_CMDLINE_FREEZE = r'''
 _OP13_RAMOOPS="op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0"
 _OP13_RAMOOPS="$_OP13_RAMOOPS loglevel=7"
 _OP13_RAMOOPS="$_OP13_RAMOOPS ramoops.console_pin=98304"
-_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
+_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on"
 if [ "${OP13_PERF:-1}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE kasan=off hardened_usercopy=off"; fi
 if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE $_OP13_RAMOOPS"; fi
 _OP13_CMDLINE_FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $_OP13_CMDLINE_BASE"
@@ -491,6 +493,16 @@ def write(rel, text):
         f.write(text)
 
 
+def inject_once(rel, anchor, new, mark, err, msg):
+    s = read(rel)
+    if mark in s:
+        return
+    if s.count(anchor) != 1:
+        raise SystemExit(err)
+    write(rel, s.replace(anchor, new, 1))
+    print(msg)
+
+
 def mods_drop():
     files = [root / "opt" / "mods-drop.txt"]
     # memcomp（OP13_MEMCOMP=1）：一加的 zram 与依赖它的模块一起去掉（opt/memcomp/mods-drop.txt）
@@ -503,7 +515,7 @@ def mods_drop():
     # 解引用 panic（c7cda6c 上机实崩）。只裁这个可选 UX 模块，蓝牙核心
     # msm_geni_serial / btpower / bluetooth 不受影响（opt/pgo/mods-drop.txt）。
     if os.environ.get("OP13_PGO", "off") != "off":
-        files.append(root / "opt" / "pgo" / "mods-drop.txt")
+        files.append(root / "opt/pgo/mods-drop.txt")
     return [ln.strip() for f in files for ln in f.read_text(encoding="utf-8").split("\n")
             if ln.strip() and not ln.strip().startswith("#")]
 
@@ -565,44 +577,35 @@ def patch_fetch_sh():
 
 
 def patch_env_sh():
-    rel = "scripts/env.sh"
-    s = read(rel)
-    changed = False
-    old = 'export KBUILD_BUILD_TIMESTAMP="Sat Nov 21 00:00:00 UTC 2026"'
-    prev = 'export KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C date -u)"'
+    rel, s, changed = "scripts/env.sh", read("scripts/env.sh"), False
+    old, prev = 'export KBUILD_BUILD_TIMESTAMP="Sat Nov 21 00:00:00 UTC 2026"', 'export KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C date -u)"'
     if "op13 fork: freeze KBUILD_BUILD_TIMESTAMP" not in s:
-        if old in s or prev in s:
-            s = s.replace(old if old in s else prev, TS_ENV_BLOCK, 1)
-            changed = True
-            print("[opt] env.sh: KBUILD_BUILD_TIMESTAMP -> per-build frozen timestamp")
-        else:
+        if old not in s and prev not in s:
             raise SystemExit("[opt] env.sh: 未找到 KBUILD_BUILD_TIMESTAMP")
-    old_id = 'export KBUILD_BUILD_HOST=build-host KBUILD_BUILD_USER=build-user KBUILD_BUILD_VERSION=1'
+        s, changed = s.replace(old if old in s else prev, TS_ENV_BLOCK, 1), True
+        print("[opt] env.sh: KBUILD_BUILD_TIMESTAMP -> per-build frozen timestamp")
+    old_id = "export KBUILD_BUILD_HOST=build-host KBUILD_BUILD_USER=build-user KBUILD_BUILD_VERSION=1"
     new_id = 'export KBUILD_BUILD_HOST="ubuntu-build" KBUILD_BUILD_USER="OnePlus" KBUILD_BUILD_VERSION=1'
     if old_id in s:
-        s = s.replace(old_id, new_id, 1)
-        changed = True
+        s, changed = s.replace(old_id, new_id, 1), True
         print("[opt] env.sh: KBUILD_BUILD_HOST/USER -> ubuntu-build/OnePlus")
     elif new_id not in s:
         raise SystemExit("[opt] env.sh: 未找到 KBUILD_BUILD_HOST/USER 行")
     afdo = 'if [ "${OP13_PERF:-1}" = 1 ]; then AFDO=(CLANG_AUTOFDO_PROFILE="$ROOT/perf/kernel.afdo"); fi'
-    pgo = ('# op13 fork: 插桩 PGO（workflow 的 pgo 输入）：gen/use 都不用 AutoFDO 的 kernel.afdo\n'
-           'if [ "${OP13_PGO:-off}" != off ]; then AFDO=(); fi\n')
     if "op13 fork: 插桩 PGO" not in s:
         if afdo not in s:
             raise SystemExit("[opt] env.sh: 未找到 AFDO 行")
-        s = s.replace(afdo, afdo + "\n" + pgo, 1)
-        changed = True
+        pgo = ('# op13 fork: 插桩 PGO（workflow 的 pgo 输入）：gen/use 都不用 AutoFDO 的 kernel.afdo\n'
+               'if [ "${OP13_PGO:-off}" != off ]; then AFDO=(); fi\n')
+        s, changed = s.replace(afdo, afdo + "\n" + pgo, 1), True
         print("[opt] env.sh: PGO 模式清空 AutoFDO 的 AFDO")
     if changed:
         write(rel, s)
 
 
 def patch_config_gki():
-    rel = "tools/config_gki.sh"
-    s = read(rel)
-    old_kn = "KNAME=-palaziks.ShiftPorts"
-    new_kn = 'KNAME="-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"'
+    rel, s = "tools/config_gki.sh", read("tools/config_gki.sh")
+    old_kn, new_kn = "KNAME=-palaziks.ShiftPorts", 'KNAME="-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"'
     if old_kn in s:
         s = s.replace(old_kn, new_kn, 1)
         print("[opt] config_gki.sh: KNAME 动态化（kernel_suffix）")
@@ -623,23 +626,22 @@ def patch_config_gki():
             raise SystemExit("[opt] config_gki.sh: NoMount residue after removal")
         print("[opt] config_gki.sh: 移除上游 -e NOMOUNT 与 CHECK 中的 NOMOUNT")
     if "op13 fork: opt/gki.conf 开关" not in s:
-        anchor = '$M olddefconfig >> "$O/../gki-config.log" 2>&1\n'
-        if s.count(anchor) != 1:
+        a = '$M olddefconfig >> "$O/../gki-config.log" 2>&1\n'
+        if s.count(a) != 1:
             raise SystemExit("[opt] config_gki.sh: olddefconfig 锚点 count != 1")
-        s = s.replace(anchor, CONFIG_FORK + anchor, 1)
-        s = s.rstrip("\n") + "\n" + CONFIG_FORK_TAIL
+        s = s.replace(a, CONFIG_FORK + a, 1).rstrip("\n") + "\n" + CONFIG_FORK_TAIL
         print("[opt] config_gki.sh: 注入 opt/gki.conf 开关与断言")
     if "OP13_PERF_CONF" not in s:
-        anchor = "PERF=${OP13_PERF:-1}\n"
-        if s.count(anchor) != 1 or s.count('"$ROOT/perf/gki.conf"') < 2:
+        a = "PERF=${OP13_PERF:-1}\n"
+        if s.count(a) != 1 or s.count('"$ROOT/perf/gki.conf"') < 2:
             raise SystemExit("[opt] config_gki.sh: perf/gki.conf 锚点不符")
-        s = s.replace('"$ROOT/perf/gki.conf"', '"$OP13_PERF_CONF"').replace(anchor, PERF_MEMCOMP + anchor, 1)
+        s = s.replace('"$ROOT/perf/gki.conf"', '"$OP13_PERF_CONF"').replace(a, PERF_MEMCOMP + a, 1)
         print("[opt] config_gki.sh: memcomp 时 perf/gki.conf 去掉 zram 开关")
     if "opt/gki.conf 关掉了 GENDWARFKSYMS" not in s:
-        anchor = "for c in $CHECK; do\n"
-        if s.count(anchor) != 1:
+        a = "for c in $CHECK; do\n"
+        if s.count(a) != 1:
             raise SystemExit("[opt] config_gki.sh: CHECK 循环锚点 count != 1")
-        s = s.replace(anchor, CONFIG_FORK_CHECK + anchor, 1)
+        s = s.replace(a, CONFIG_FORK_CHECK + a, 1)
         print("[opt] config_gki.sh: 必开检查随 opt/gki.conf 去掉 GENDWARFKSYMS（ThinLTO）")
     if "op13 fork: final CMDLINE and RD_ZSTD frozen" not in s:
         s = s.rstrip("\n") + "\n" + CONFIG_CMDLINE_FREEZE
@@ -648,25 +650,16 @@ def patch_config_gki():
 
 
 def patch_build_gki():
-    rel = "scripts/build_gki.sh"
-    s = read(rel)
+    rel, s = "scripts/build_gki.sh", read("scripts/build_gki.sh")
     if "op13 fork: refresh one KBUILD_BUILD_TIMESTAMP" not in s:
-        anchor = '. "$(dirname "$0")/env.sh"\n'
-        if s.count(anchor) != 1:
+        a = '. "$(dirname "$0")/env.sh"\n'
+        if s.count(a) != 1:
             raise SystemExit("[opt] build_gki.sh: env.sh source anchor count != 1")
-        s = s.replace(
-            anchor,
-            '_OP13_TS_OVERRIDE=${KBUILD_BUILD_TIMESTAMP:-}\n' + anchor + BUILD_GKI_TS_AFTER,
-            1,
-        )
+        s = s.replace(a, '_OP13_TS_OVERRIDE=${KBUILD_BUILD_TIMESTAMP:-}\n' + a + BUILD_GKI_TS_AFTER, 1)
         print("[opt] build_gki.sh: 每次 GKI 构建刷新 out/.build_timestamp")
     if "_OP13_WANT_SFX" not in s:
         lines = s.split("\n")
-        i = None
-        for k, ln in enumerate(lines):
-            if "ShiftPorts$" in ln and "grep -qE" in ln:
-                i = k
-                break
+        i = next((k for k, ln in enumerate(lines) if "ShiftPorts$" in ln and "grep -qE" in ln), None)
         if i is None:
             raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言")
         if "build_gki: kernel release is" not in lines[i + 1]:
@@ -677,7 +670,7 @@ def patch_build_gki():
             'case "$_OP13_KREL" in',
             '\t6.18.*-"$_OP13_WANT_SFX") ;;',
             '\t*) echo "build_gki: kernel release is $_OP13_KREL (want 6.18.*-$_OP13_WANT_SFX)"; exit 1 ;;',
-            'esac',
+            "esac",
         ]
         s = "\n".join(lines)
         print("[opt] build_gki.sh: kernel release 校验改为 kernel_suffix 动态匹配")
@@ -685,15 +678,13 @@ def patch_build_gki():
 
 
 def patch_prep_common():
-    rel = "tools/prep_common.sh"
-    s = read(rel)
+    rel, s = "tools/prep_common.sh", read("tools/prep_common.sh")
     anchor = "# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins"
     if s.count(anchor) != 1:
         raise SystemExit("[opt] prep_common.sh: built-in initramfs 注释锚点 count != 1")
     ins = ""
     if "op13 fork: LTO 链接参数" not in s:
-        # 必须在上游 perf_tune.py 之后：两者都改 src/common 的 Makefile，各自的锚点互不重叠
-        if s.find("tools/perf_tune.py\" \"$C\"") > s.find(anchor):
+        if s.find('tools/perf_tune.py" "$C"') > s.find(anchor):
             raise SystemExit("[opt] prep_common.sh: perf_tune.py 调用不在 built-in initramfs 锚点之前")
         ins += THINLTO_BLOCK
         print("[opt] prep_common.sh: 注入 LTO 链接参数（opt/thinlto.py）")
@@ -785,44 +776,38 @@ def patch_build_tp():
 
 
 def patch_build_vendor():
-    rel = "scripts/build_vendor.sh"
-    s = read(rel)
-    drop = mods_drop()
+    rel, s, drop = "scripts/build_vendor.sh", read("scripts/build_vendor.sh"), mods_drop()
     if "opt 跳过死模块编译" not in s and drop:
-        anchor = 'SYMS="$S/Module.symvers'
-        if anchor not in s:
+        a = 'SYMS="$S/Module.symvers'
+        if a not in s:
             raise SystemExit("[opt] build_vendor.sh: 未找到 SYMS 锚点")
-        # oplus_lock_torture 会二次编译成功（CI 曾因此假红叉）；build_vendor 只提前跳过两份死 WiFi，
-        # build_bootimg.sh 仍按完整 opt/mods-drop.txt 兜底剔除全部 3 个模块。
         drop_v = [d for d in drop if d != "oplus_lock_torture"]
-        s = s.replace(anchor, VENDOR_BLOCK.replace("__DROP__", " ".join(drop_v)) + anchor, 1)
+        s = s.replace(a, VENDOR_BLOCK.replace("__DROP__", " ".join(drop_v)) + a, 1)
         print("[opt] build_vendor.sh: 注入死模块提前跳过 " + " ".join(drop_v))
         held = "# the scheduler group's members held out of pass 2 and still not built\n"
         if s.count(held) != 1:
             raise SystemExit("[opt] build_vendor.sh: 调度组 held 检查锚点 count != 1")
         s = s.replace(held, SG_DROP_BLOCK + held, 1)
     if "op13: vendor-prep-cache" not in s:
-        a1 = 'P1=$W/op13\n'
+        a1 = "P1=$W/op13\n"
         if s.count(a1) != 1:
             raise SystemExit("[opt] build_vendor.sh: 未找到 P1 锚点")
         s = s.replace(a1, a1 + VENDOR_CACHE_HEAD, 1)
-        import re as _re
         pat_p1 = r'^build "\$P1" (?:.*\\\n)*.*$'
-        if len(_re.findall(pat_p1, s, _re.M)) != 1:
+        ms = list(re.finditer(pat_p1, s, re.M))
+        if len(ms) != 1:
             raise SystemExit("[opt] build_vendor.sh: build P1 命令匹配数 != 1")
-        m = _re.search(pat_p1, s, _re.M)
-        blk_p1 = m.group(0)
+        m, blk_p1 = ms[0], ms[0].group(0)
         if "msm8750" not in blk_p1 or blk_p1.rstrip().endswith("\\"):
             raise SystemExit("[opt] build_vendor.sh: build P1 命令解析异常")
         s = s[:m.start()] + VENDOR_CACHE_TAIL.replace("__BUILD__", blk_p1) + s[m.end():]
-        m2 = _re.search(
-            r'^[ \t]*P2=\$W/op15\n'
-            r'([ \t]*prepare "\$P2" "\$ROOT/src/mods8850" 6\.12\n'
-            r'[ \t]*# Wi-Fi comes from this tree[^\n]*\n'
-            r'[ \t]*python3 -I "\$ROOT/scripts/vendor_fix\.py" --only qcacld "\$P2/tree"\n)', s, _re.M)
+        m2 = re.search(
+            r'^[ \t]*P2=\$W/op15\n([ \t]*prepare "\$P2" "\$ROOT/src/mods8850" 6\.12\n'
+            r'[ \t]*# Wi-Fi comes from this tree[^\n]*\n[ \t]*python3 -I "\$ROOT/scripts/vendor_fix\.py" --only qcacld "\$P2/tree"\n)',
+            s, re.M)
         if not m2:
             raise SystemExit("[opt] build_vendor.sh: 未找到 P2 prepare 锚点")
-        s = s[:m2.start()] + m2.group(0).split('prepare')[0] + VENDOR_CACHE_P2 + s[m2.end():]
+        s = s[:m2.start()] + m2.group(0).split("prepare")[0] + VENDOR_CACHE_P2 + s[m2.end():]
         print("[opt] build_vendor.sh: 注入 vendor-prep-cache（op13/op15 预处理缓存 + pass1 peach 跳过）")
     # The upstream script tolerates missing optional modules, including WALT.
     anchor = 'WSYMS=\n'
@@ -870,19 +855,22 @@ def patch_build_walt():
 
 
 def patch_build_bootimg():
-    rel = "scripts/build_bootimg.sh"
-    s = read(rel)
+    rel, s = "scripts/build_bootimg.sh", read("scripts/build_bootimg.sh")
+    if "fw_devlink=on" not in s:
+        a = 'BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"\n'
+        if s.count(a) != 1:
+            raise SystemExit("[opt] build_bootimg.sh: BASE cmdline anchor count != 1")
+        s = s.replace(a, a + 'BASE="$BASE fw_devlink=on"\n', 1)
+        print("[opt] build_bootimg.sh: 注入 fw_devlink=on（待机功耗修复）")
     drop = mods_drop()
     if "OP13_MODS_DROP" not in s and drop:
-        anchor = 'for d in $DROP; do rm -f "$K/$d.ko"; done\n'
-        if s.count(anchor) != 1:
+        a = 'for d in $DROP; do rm -f "$K/$d.ko"; done\n'
+        if s.count(a) != 1:
             raise SystemExit("[opt] build_bootimg.sh: DROP 循环锚点 count != 1")
-        s = s.replace(anchor, DROPPED_BLOCK.replace("__DROP__", " ".join(drop)) + anchor, 1)
+        s = s.replace(a, DROPPED_BLOCK.replace("__DROP__", " ".join(drop)) + a, 1)
         print("[opt] build_bootimg.sh: 注入模块裁剪 " + " ".join(drop))
-    # boot.img（不加载新驱动的那份）本 fork 不用：不再二次 relink（每次省约 1 分钟），末尾报告改报 boot-full.img
-    old_relink = 'relink "$B/initramfs.cpio" "$B/boot.img"'
-    if old_relink in s:
-        s = s.replace(old_relink, "# [opt] skipped unused boot.img relink", 1)
+    if 'relink "$B/initramfs.cpio" "$B/boot.img"' in s:
+        s = s.replace('relink "$B/initramfs.cpio" "$B/boot.img"', "# [opt] skipped unused boot.img relink", 1)
         print("[opt] build_bootimg.sh: 跳过 boot.img 的二次 relink")
     # 上游 9080d0e 起，build_bootimg.sh 自己给 boot-full.img 和 boot.img 加 AVB hash footer：下载 avbtool 和测试
     # 密钥，按 device/op13/stock/avb-boot.txt 的属性封装。本 fork 保留自己的封装链路：这里产出不带 footer 的
@@ -894,18 +882,15 @@ def patch_build_bootimg():
     avb_skipped = 0
     for line in (
         'avb_get avbtool.py e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b "$AVB/avbtool.py"',
-        'avb_get test/data/testkey_rsa4096.pem 6a224754880a57ab9cbd308267cd157d94cf05a1c8cb851aec4090e045d24121 '
-        '"$AVB/testkey_rsa4096.pem"',
+        'avb_get test/data/testkey_rsa4096.pem 6a224754880a57ab9cbd308267cd157d94cf05a1c8cb851aec4090e045d24121 "$AVB/testkey_rsa4096.pem"',
         'avb_footer "$B/boot-full.img"',
         'avb_footer "$B/boot.img"',
     ):
-        if s.count("\n" + avb_prefix + line) == 1 and s.count("\n" + line) == 0:
+        if s.count("\n" + avb_pfx + line) == 1 and s.count("\n" + line) == 0:
             continue
         if s.count("\n" + line) != 1:
             raise SystemExit(f"[opt] build_bootimg.sh: AVB 行锚点 count != 1: {line.split()[0]} {line.split()[1]}")
-        s = s.replace("\n" + line, "\n" + avb_prefix + line, 1)
-        avb_skipped += 1
-    # 改完之后不能再有未注释的 avb_get / avb_footer 调用（函数定义行是 "名字() {"，不以此为前缀）
+        s, avb_skipped = s.replace("\n" + line, "\n" + avb_pfx + line, 1), avb_skipped + 1
     for ln in s.split("\n"):
         if ln.startswith(("avb_get ", "avb_footer ")):
             raise SystemExit(f"[opt] build_bootimg.sh: 仍有未注释的 AVB 调用: {ln}")
@@ -923,8 +908,7 @@ def patch_build_bootimg():
         i1 = s.find("\ndone\n", i0)
         if i0 < 0 or i1 < 0:
             raise SystemExit("[opt] build_bootimg.sh: 未找到 strip 循环")
-        nl = s.find("\n", i1 + 1) + 1
-        s = s[:i0] + PARALLEL_STRIP_BLOCK + s[nl:]
+        s = s[:i0] + PARALLEL_STRIP_BLOCK + s[s.find("\n", i1 + 1) + 1:]
         print("[opt] build_bootimg.sh: strip+sign 改为并发（xargs -P）")
     write(rel, s)
 
@@ -943,22 +927,48 @@ def patch_perf_tune():
         '            sys.exit(f"perf_tune: {p} does not apply:\\n{r.stderr[-1500:]}")\n'
         '        subprocess.run(git + [pp], check=True)\n'
     )
-    new = (
-        '        r = subprocess.run(git + ["--check", pp], capture_output=True, text=True)\n'
-        '        if r.returncode:\n'
-        '            # op13 fork: -C1 fallback for minor LTS trailing-context drift (opt/apply_inject.py)\n'
-        '            r1 = subprocess.run(git + ["-C1", "--check", pp], capture_output=True, text=True)\n'
-        '            if r1.returncode == 0:\n'
-        '                subprocess.run(git + ["-C1", pp], check=True)\n'
-        '                changed.append(p)\n'
-        '                continue\n'
-        '            sys.exit(f"perf_tune: {p} does not apply:\\n{r.stderr[-1500:]}")\n'
-        '        subprocess.run(git + [pp], check=True)\n'
-    )
-    if s.count(old) != 1:
-        raise SystemExit("[opt] perf_tune.py: patches() anchor count != 1")
-    write(rel, s.replace(old, new, 1))
-    print("[opt] perf_tune.py: 注入补丁 -C1 上下文回退（适配 6.18.68）")
+    inject_once("tools/perf_tune.py", old,
+                '        r = subprocess.run(git + ["--check", pp], capture_output=True, text=True)\n'
+                '        if r.returncode:\n'
+                '            # op13 fork: -C1 fallback for minor LTS trailing-context drift (opt/apply_inject.py)\n'
+                '            r1 = subprocess.run(git + ["-C1", "--check", pp], capture_output=True, text=True)\n'
+                '            if r1.returncode == 0:\n'
+                '                subprocess.run(git + ["-C1", pp], check=True)\n'
+                '                changed.append(p)\n                continue\n'
+                '            sys.exit(f"perf_tune: {p} does not apply:\\n{r.stderr[-1500:]}")\n'
+                '        subprocess.run(git + [pp], check=True)\n',
+                "op13 fork: -C1 fallback", "[opt] perf_tune.py: patches() anchor count != 1",
+                "[opt] perf_tune.py: 注入补丁 -C1 上下文回退（适配 6.18.68）")
+
+
+def patch_build_tp():
+    a = 'python3 -I "$ROOT/scripts/tp_op13_fix.py" "$TP"\n'
+    inject_once("scripts/build_tp.sh", a, a +
+                'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only governor_msm_adreno_tz "$TP"\n'
+                'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only smcinvoke "$TP"\n',
+                "governor_msm_adreno_tz", "[opt] build_tp.sh: tp_op13_fix.py anchor count != 1",
+                "[opt] build_tp.sh: 注入 KGSL 前瞻提频 + smcinvoke 日志降噪")
+
+
+def patch_build_soc():
+    a, add = 'python3 -I "$ROOT/scripts/soc_fix.py" "$S" "$C"\n', 'python3 -I "$ROOT/opt/soc_fix.py" "$S"\n'
+    inject_once("scripts/build_soc.sh", a, a + add, add,
+                "[opt] build_soc.sh: soc_fix.py anchor count != 1",
+                "[opt] build_soc.sh: 注入 opt/soc_fix.py（qcom-dcvs × chaos 主动提频）")
+
+
+def patch_build_walt():
+    for a, add, err, msg in (
+        ('python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"\n',
+         'python3 -I "$ROOT/opt/walt_chaos_gate.py" "$W/walt"\n',
+         "[opt] build_walt.sh: walt_fix.py anchor count != 1",
+         "[opt] build_walt.sh: 注入 opt/walt_chaos_gate.py（sched-walt 原生门控）"),
+        ('python3 -I "$ROOT/scripts/vendor_fix618.py" "$P"\n',
+         'python3 -I "$ROOT/opt/walt_chaos_gate.py" --penalty "$P"\n',
+         "[opt] build_walt.sh: penalty vendor_fix618.py anchor count != 1",
+         "[opt] build_walt.sh: 注入 opt/walt_chaos_gate.py --penalty（sched-penalty 原生门控）"),
+    ):
+        inject_once("scripts/build_walt.sh", a, a + add, add, err, msg)
 
 
 def patch_vendor_kbuild():
@@ -992,10 +1002,9 @@ def patch_vendor_kbuild():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--fetch-only":
-        patch_fetch_sh()
-        sys.exit(0)
     patch_fetch_sh()
+    if FETCH_ONLY:
+        sys.exit(0)
     patch_env_sh()
     patch_config_gki()
     patch_build_gki()
@@ -1007,5 +1016,5 @@ if __name__ == "__main__":
     patch_vendor_kbuild()
     patch_build_walt()
     patch_build_bootimg()
-    subprocess.run([sys.executable, "-I", str(root / "opt" / "fast_relink.py"), str(root)], check=True)
+    subprocess.run([sys.executable, "-I", str(root / "opt/fast_relink.py"), str(root)], check=True)
     print("[opt] apply_inject 完成")
