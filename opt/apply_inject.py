@@ -379,6 +379,8 @@ vendor/oplus/kernel/cpu/sched/sched_assist/sched_assist.c|chaos-sensor: sched_as
 vendor/oplus/kernel/cpu/sched/sched_assist/sched_assist.c|chaos-sensor: sched_assist register
 vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_group hint
 vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_group register
+vendor/oplus/kernel/synchronize/sched_assist_locking.c|chaos-gate: sched_assist_locking header
+vendor/oplus/kernel/synchronize/sched_assist_locking.c|chaos-gate: sched_assist_locking time
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -732,6 +734,11 @@ def patch_build_soc():
                '\t|| { echo "build_soc: opt haptics 修复未生效"; exit 1; }\n')
         s = s.replace(soc_anchor, soc_anchor + add, 1)
         print("[opt] build_soc.sh: 注入 opt/vendor_fix.py（qcom-hv-haptics）")
+    if "opt/soc_fix.py" not in s:
+        if s.count(soc_anchor) != 1:
+            raise SystemExit("[opt] build_soc.sh: soc_fix.py anchor count != 1")
+        s = s.replace(soc_anchor, soc_anchor + 'python3 -I "$ROOT/opt/soc_fix.py" "$S"\n', 1)
+        print("[opt] build_soc.sh: 注入 opt/soc_fix.py（qcom-dcvs × chaos 主动提频）")
     anchor = 'exit $rc\n'
     check = '''if [ "$rc" -eq 0 ] && [ -z "$(find "$S" -name bwmon.ko -size +0c -print -quit)" ]; then
     echo "build_soc: bwmon.ko missing, check $LOG and $DROP" >&2
@@ -757,6 +764,14 @@ def patch_build_tp():
             raise SystemExit("[opt] build_tp.sh: gpuconf filter anchor count != 1")
         s = s.replace(anchor, timeout + anchor, 1)
         changed = True
+    # KGSL 前瞻提频（opt/vendor_fix.py，walunt236）
+    if "governor_msm_adreno_tz" not in s:
+        anchor = 'python3 -I "$ROOT/scripts/tp_op13_fix.py" "$TP"\n'
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_tp.sh: tp_op13_fix.py anchor count != 1")
+        s = s.replace(anchor, anchor + 'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only governor_msm_adreno_tz "$TP"\n', 1)
+        changed = True
+        print("[opt] build_tp.sh: 注入 opt/vendor_fix.py（governor_msm_adreno_tz）")
     # smcinvoke 日志降噪（JlANBA 9dcbdbb，opt/vendor_fix.py）
     if "--only smcinvoke" not in s:
         anchor = 'python3 -I "$ROOT/scripts/tp_op13_fix.py" "$TP"\n'
@@ -886,11 +901,11 @@ def patch_build_bootimg():
         'avb_footer "$B/boot-full.img"',
         'avb_footer "$B/boot.img"',
     ):
-        if s.count("\n" + avb_pfx + line) == 1 and s.count("\n" + line) == 0:
+        if s.count("\n" + avb_prefix + line) == 1 and s.count("\n" + line) == 0:
             continue
         if s.count("\n" + line) != 1:
             raise SystemExit(f"[opt] build_bootimg.sh: AVB 行锚点 count != 1: {line.split()[0]} {line.split()[1]}")
-        s, avb_skipped = s.replace("\n" + line, "\n" + avb_pfx + line, 1), avb_skipped + 1
+        s, avb_skipped = s.replace("\n" + line, "\n" + avb_prefix + line, 1), avb_skipped + 1
     for ln in s.split("\n"):
         if ln.startswith(("avb_get ", "avb_footer ")):
             raise SystemExit(f"[opt] build_bootimg.sh: 仍有未注释的 AVB 调用: {ln}")
@@ -939,36 +954,6 @@ def patch_perf_tune():
                 '        subprocess.run(git + [pp], check=True)\n',
                 "op13 fork: -C1 fallback", "[opt] perf_tune.py: patches() anchor count != 1",
                 "[opt] perf_tune.py: 注入补丁 -C1 上下文回退（适配 6.18.68）")
-
-
-def patch_build_tp():
-    a = 'python3 -I "$ROOT/scripts/tp_op13_fix.py" "$TP"\n'
-    inject_once("scripts/build_tp.sh", a, a +
-                'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only governor_msm_adreno_tz "$TP"\n'
-                'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only smcinvoke "$TP"\n',
-                "governor_msm_adreno_tz", "[opt] build_tp.sh: tp_op13_fix.py anchor count != 1",
-                "[opt] build_tp.sh: 注入 KGSL 前瞻提频 + smcinvoke 日志降噪")
-
-
-def patch_build_soc():
-    a, add = 'python3 -I "$ROOT/scripts/soc_fix.py" "$S" "$C"\n', 'python3 -I "$ROOT/opt/soc_fix.py" "$S"\n'
-    inject_once("scripts/build_soc.sh", a, a + add, add,
-                "[opt] build_soc.sh: soc_fix.py anchor count != 1",
-                "[opt] build_soc.sh: 注入 opt/soc_fix.py（qcom-dcvs × chaos 主动提频）")
-
-
-def patch_build_walt():
-    for a, add, err, msg in (
-        ('python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"\n',
-         'python3 -I "$ROOT/opt/walt_chaos_gate.py" "$W/walt"\n',
-         "[opt] build_walt.sh: walt_fix.py anchor count != 1",
-         "[opt] build_walt.sh: 注入 opt/walt_chaos_gate.py（sched-walt 原生门控）"),
-        ('python3 -I "$ROOT/scripts/vendor_fix618.py" "$P"\n',
-         'python3 -I "$ROOT/opt/walt_chaos_gate.py" --penalty "$P"\n',
-         "[opt] build_walt.sh: penalty vendor_fix618.py anchor count != 1",
-         "[opt] build_walt.sh: 注入 opt/walt_chaos_gate.py --penalty（sched-penalty 原生门控）"),
-    ):
-        inject_once("scripts/build_walt.sh", a, a + add, add, err, msg)
 
 
 def patch_vendor_kbuild():
