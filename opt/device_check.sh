@@ -97,6 +97,9 @@ else
 fi
 if [ -r /sys/kernel/mm/memcomp/stat ]; then
 	say memcomp "$(awk -v comp="$(cat /sys/kernel/mm/memcomp/compressor 2>/dev/null || echo unknown)" '{r=$2>0?$1/$2:0; printf "comp=%s stored=%dMB compr=%dMB pool=%dMB ratio=%.2fx", comp, $1/1048576, $2/1048576, $3/1048576, r}' /sys/kernel/mm/memcomp/stat)"
+	if [ -r /sys/kernel/mm/memcomp/rust_stat ]; then
+		say rust_memcomp "$(awk '/^(samefill_hits|entropy_skips|rust_lz4_comp|zstd_comp|zstd_saved_bytes|zstd_refault_permille|dedup_entries|dedup_hits|tdma_yields) /{printf "%s=%s ", $1, $2}' /sys/kernel/mm/memcomp/rust_stat)"
+	fi
 else
 	say memcomp "absent"
 fi

@@ -87,6 +87,10 @@ apply_mm() {
   w /proc/sys/vm/dirty_expire_centisecs 1000
   w /sys/kernel/mm/memcomp/dedup_enable 1
   w /sys/kernel/mm/memcomp/recomp_enable 0
+  w /sys/kernel/mm/memcomp/zstd_enable 1
+  w /sys/kernel/mm/memcomp/zstd_level 3
+  w /sys/kernel/mm/memcomp/rust_lz4_enable 1
+  w /sys/kernel/mm/memcomp/entropy_skip_enable 1
   w /sys/module/memcomp/parameters/max_stored_pct 50
 }
 

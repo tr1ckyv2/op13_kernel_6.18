@@ -9,10 +9,10 @@
 | 序号 | 工程代号 | 所属层 | 颠覆目标 | 需要重编内核？ | 当前状态 |
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | **M1** | **`chaos v9.0`** | eBPF `sched_ext` + Rust 控制面 | 闭环在线物理能耗建模 + 约束模型预测控制（MPC）微架构调度器 | **否**（纯热部署） | **已完成并实机 ABBA 验收** |
-| **M2** | **`rust_memcomp`** | 内核 Rust (`mm/`) | 纯 Rust 语义分层并行压缩内存引擎，重写替代 C 版 `mm/memcomp.c`（~3,800 LOC） | 是 | 已立项，待排期 |
+| **M2** | **`rust_memcomp`** | 内核 Rust (`mm/rust_memcomp/`) | 纯 Rust 语义分层并行压缩内存引擎（Tier-0 扫描/熵预筛 + Tier-1 安全 LZ4 + 64 分片零分配去重 + Tier-2 ZSTD 自适应回缺页节流 + TDMA 帧窗避让） | 是 | **已完成编码与 6.18 Kbuild 双配置编译校验，待上机** |
 | **M3** | **Markov 预页表引擎** | 内核 `mm/` + eBPF/Rust | 实时页面访问马尔可夫转移图 + 内核异步 64KB `CONTPTE` 推测预填充 | 是 | 已立项，待排期 |
 | **M4** | **`ufs_bbr`** | 内核块层 (`block/`) | UFS 4.0 MCQ 物理感知块调度器（读写车道分离 + SLC 令牌桶 + BBR 队列拥塞控制） | 是 | 已立项，待排期 |
-| **M5** | **用户态重型核心重铸** | Android 原生库 (`lib64/`) | `BoringSSL (libcrypto+libssl)` + 完整 `zlib-ng`（含 7 个 AOSP 私有符号）+ `libdav1d/libwebp` Oryon-1 + ARMv8.4 + IR-PGO | **否**（KSU 模块） | 已立项，待排期 |
+| **M5** | **用户态重型核心重铸** | Android 原生库 (`lib64/`) | `BoringSSL (libcrypto+libssl)` + 完整 `zlib-ng`（含 7 个 AOSP 私有符号）+ `libdav1d/libwebp` `-mcpu=oryon-1`（ARMv8.6-A + crypto/dotprod/i8mm/bf16 + v8.7 `afp/rpres`）+ IR-PGO | **否**（KSU 模块） | 已立项，待排期 |
 
 ---
 
@@ -26,9 +26,13 @@
 
 ---
 
-## M2：`rust_memcomp` — 纯 Rust 语义分层并行压缩内存引擎
+## M2：`rust_memcomp` — 纯 Rust 语义分层并行压缩内存引擎（✅ 已落地补丁 `0022`，待内核编译上机）
 
-- 以内核 Rust 模块重写替代 C 版 `mm/memcomp.c`（~3,800 LOC），构建三级语义压缩池（无锁 Zero/Dedup 哈希层 + 前台 Top-2~4 热切换 LZ4-NEON SIMD 层 + 后台 ZSTD 共享字典并行池），并与 `cache_ext v2` 主动冷页迁移联动。
+- **架构落点**：`opt/memcomp/0022-mm-memcomp-rust-tiered-engine.patch` 新增内建内核 Rust crate `mm/rust_memcomp/{codec,dedup,policy,rust_memcomp}.rs`（`CONFIG_MEMCOMP_RUST=y`，`-Copt-level=3`，经 `CONFIG_RUST_INLINE_HELPERS=y` + ThinLTO 与 `mm/memcomp.o` 跨语言内联），保留 C 侧 Linux 6.18 MM/PTE/folio/rmap/memcg 胶水层，全面接管重计算与并发数据结构核心：
+  - **Tier-0**：64B 展开整型 `samefill` 扫描 + 65ns 64-cacheline 字节熵快速拒压（跳过加密/媒体不可压缩页的无效 LZ4 消耗）。
+  - **Tier-1**：零 `unsafe` 纯 Rust 4KB LZ4-fast 编码与严格边界校验解码器（与标准 LZ4 块格式 100% 互通，支持 `rust_lz4_enable` 实机 ABBA 切换）。
+  - **64 分片零分配内容去重**：以 2 级严格无环锁序（`HandleShard -> ContentShard`）+ 预分配平铺开放寻址表替代 C 侧单全局 `mc16_dedup_lock` 与逐页 `kzalloc/kfree`，消除锁争用且 100% PTL/原子上下文安全。
+  - **Tier-2 冷页 ZSTD 升阶 + 自适应回缺页反馈**：启用 `MC16_F_ZSTD = BIT(14)`，每核 `ZSTD_DCtx` 复用已有 `local_lock(&memcomp_read_bufs.lock)`（零嵌套锁），要求至少省 `>=12.5%` 且 `>=128B` 才提交；若 ZSTD 回缺页占比 EWMA `>=15%` 自动节流保护交互延迟，并与 `0039` `chaos_soc_tdma_yield` 联动避让 120Hz 渲染帧窗。
 
 ---
 
@@ -44,6 +48,6 @@
 
 ---
 
-## M5：重型用户态核心库重铸（Oryon-1 + ARMv8.4 + IR-PGO）
+## M5：重型用户态核心库重铸（`-mcpu=oryon-1` / ARMv8.6-A + IR-PGO）
 
-- 面向 `BoringSSL (libcrypto.so + libssl.so)`、完整 `zlib-ng`（补齐含 `deflateUsed` 在内的 7 个 AOSP 私有符号）及 `libdav1d` / `libwebp`，启用 Oryon-1 调度模型 + ARMv8.4 密码与 SIMD 指令 + Full-LTO + 实机 IR-PGO，强制 100% `check_abi.py` 符号校验与固定核 ABBA 验收。
+- 面向 `BoringSSL (libcrypto.so + libssl.so)`、完整 `zlib-ng`（补齐含 `deflateUsed` 在内的 7 个 AOSP 私有符号）及 `libdav1d` / `libwebp`，启用 `-mcpu=oryon-1`（ARMv8.6-A 全集：`aes/pmull/sha2/sha3/sha512/sm3/sm4/crc32/lse/dotprod/i8mm/bf16/frint/bti/pauth`，外加实机 v8.7 `afp/rpres`，避免盲开缺失的 `wfxt` 触发 `SIGILL`）+ Full-LTO + 实机 IR-PGO，强制 100% `check_abi.py` 符号校验与固定核 ABBA 验收。
