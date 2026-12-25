@@ -108,7 +108,7 @@ if [ -r /sys/block/sda/queue/iosched/stats ]; then
 	say ufs_bbr "$(awk '/^(disp_t0_read|disp_sync_read|disp_sync_write|disp_bg_write|bbr_throttled|slc_throttled|tdma_paced|aged_bypass|min_rd_rtt_us|ewma_rd_rtt_us|write_cwnd) /{printf "%s=%s ", $1, $2}' /sys/block/sda/queue/iosched/stats)"
 fi
 if [ -r /proc/markov_prefault ]; then
-	say markov_prefault "$(awk '/^(enabled|damped|major_faults|transitions|predictions|dispatched|hits|hit_rate_permille|tdma_skips) /{printf "%s=%s ", $1, $2}' /proc/markov_prefault)"
+	say markov_prefault "$(awk '/^(enabled|eff_conf_pct|faults_seen|nonseq_jumps|pred_2nd|pred_1st|issued_64k|already_cached|useful_hits|hit_rate_pct|tdma_yields) /{printf "%s=%s ", $1, $2}' /proc/markov_prefault)"
 fi
 say tcp_congestion "$(cat /proc/sys/net/ipv4/tcp_congestion_control)"
 say loadavg "$(cut -d' ' -f1-3 /proc/loadavg)"

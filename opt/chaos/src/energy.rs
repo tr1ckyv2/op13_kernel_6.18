@@ -383,10 +383,22 @@ impl EnergyModel {
             }
         }
         if got_theta {
+            for i in 0..RLS_DIM {
+                cov[i][i] = cov[i][i].clamp(1e-3, RLS_INIT_VAR[i]);
+            }
+            for i in 0..RLS_DIM {
+                for j in (i + 1)..RLS_DIM {
+                    let sym = 0.5 * (cov[i][j] + cov[j][i]);
+                    let lim = 0.85 * (cov[i][i] * cov[j][j]).sqrt();
+                    let capped = sym.clamp(-lim, lim);
+                    cov[i][j] = capped;
+                    cov[j][i] = capped;
+                }
+            }
             self.theta = theta;
             self.cov = cov;
             self.rls_updates = updates;
-            self.ema_err_mw = ema_err;
+            self.ema_err_mw = ema_err.clamp(0.0, 10_000.0);
             true
         } else {
             false

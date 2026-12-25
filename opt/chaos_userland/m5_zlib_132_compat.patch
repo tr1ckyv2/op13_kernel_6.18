@@ -1,6 +1,6 @@
 diff -ruN '--exclude=.git' a/compress.c b/compress.c
 --- a/compress.c	2026-12-25 23:04:13.473901740 +0800
-+++ b/compress.c	2026-12-25 23:06:05.371518941 +0800
++++ b/compress.c	2026-12-25 23:20:17.519524711 +0800
 @@ -1,5 +1,5 @@
  /* compress.c -- compress a memory buffer
 - * Copyright (C) 1995-2005, 2014, 2016 Jean-loup Gailly, Mark Adler
@@ -72,13 +72,15 @@ diff -ruN '--exclude=.git' a/compress.c b/compress.c
  int ZEXPORT compress(Bytef *dest, uLongf *destLen, const Bytef *source,
                       uLong sourceLen) {
      return compress2(dest, destLen, source, sourceLen, Z_DEFAULT_COMPRESSION);
-@@ -69,17 +88,12 @@
+@@ -69,17 +88,14 @@
       If the default memLevel or windowBits for deflateInit() is changed, then
     this function needs to be updated.
   */
 +z_size_t ZEXPORT compressBound_z(z_size_t sourceLen) {
 +    z_size_t bound = sourceLen + (sourceLen >> 12) + (sourceLen >> 14) +
 +                     (sourceLen >> 25) + 13;
++    /* Preserve Chromium/AOSP zlib 0.8% safety headroom (matches Android 17 stock). */
++    bound += bound >> 7;
 +    return bound < sourceLen ? (z_size_t)-1 : bound;
 +}
  uLong ZEXPORT compressBound(uLong sourceLen) {

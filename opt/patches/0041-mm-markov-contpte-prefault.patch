@@ -46,7 +46,7 @@ diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
 new file mode 100644
 --- /dev/null
 +++ b/mm/markov_prefault.c
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,589 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Real-time 1st/2nd-order Markov page-transition graph & async 64KB CONTPTE
@@ -225,13 +225,13 @@ new file mode 100644
 +			node = n;
 +			break;
 +		}
-+		if (!n->key && !victim) {
-+			victim = n;
-+		} else if (!victim || (now_j - n->last_jiffies) > worst_age) {
-+			if (!victim || victim->key) {
-+				worst_age = now_j - n->last_jiffies;
++		if (!n->key) {
++			if (!victim || victim->key)
 +				victim = n;
-+			}
++		} else if (!victim ||
++			   (victim->key && (now_j - n->last_jiffies) > worst_age)) {
++			worst_age = now_j - n->last_jiffies;
++			victim = n;
 +		}
 +	}
 +
@@ -370,8 +370,8 @@ new file mode 100644
 +		};
 +		DEFINE_READAHEAD(ractl, file, &ra, mapping, job->dst_pgoff);
 +
-+		page_cache_ra_order(&ractl, &ra);
 +		mk_spec_record(inode->i_sb->s_dev, inode->i_ino, job->dst_cluster);
++		page_cache_ra_order(&ractl, &ra);
 +		atomic64_inc(&mk_stat_issued);
 +	}
 +
@@ -411,7 +411,11 @@ new file mode 100644
 +		return;
 +	mapping = file->f_mapping;
 +	if (unlikely(!mapping || (!mapping->a_ops->readahead &&
-+				  !mapping->a_ops->read_folio)))
++				  !mapping->a_ops->read_folio) ||
++		     READ_ONCE(file->f_ra.ra_pages) == 0))
++		return;
++
++	if (unlikely((index >> MK_CONTPTE_ORDER) > U32_MAX))
 +		return;
 +
 +	dev = inode->i_sb->s_dev;

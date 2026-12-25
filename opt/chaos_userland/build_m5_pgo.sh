@@ -239,11 +239,123 @@ static int bench_lz4(const char *dir) {
     return 0;
 }
 
+typedef struct {
+    uint8_t *buf;
+    size_t len, cap, pos;
+} png_mem_t;
+
+static void png_write_cb(void *png_ptr, uint8_t *data, size_t len) {
+    void *(*get_io)(void *) = NULL;
+    (void)get_io;
+    /* io_ptr is passed via global in single-threaded bench to avoid extra dlsym per chunk */
+    extern png_mem_t *g_png_io;
+    if (g_png_io->len + len > g_png_io->cap) return;
+    memcpy(g_png_io->buf + g_png_io->len, data, len);
+    g_png_io->len += len;
+}
+static void png_flush_cb(void *png_ptr) { (void)png_ptr; }
+static void png_read_cb(void *png_ptr, uint8_t *data, size_t len) {
+    (void)png_ptr;
+    extern png_mem_t *g_png_io;
+    if (g_png_io->pos + len > g_png_io->len) return;
+    memcpy(data, g_png_io->buf + g_png_io->pos, len);
+    g_png_io->pos += len;
+}
+png_mem_t *g_png_io = NULL;
+
+static int bench_png(const char *dir) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/libpng.so", dir);
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { fprintf(stderr, "dlopen %s failed: %s\n", path, dlerror()); return 1; }
+
+    uint32_t (*access_ver)(void) = dlsym(h, "png_access_version_number");
+    void *(*cr_w)(const char *, void *, void *, void *) = dlsym(h, "png_create_write_struct");
+    void *(*cr_r)(const char *, void *, void *, void *) = dlsym(h, "png_create_read_struct");
+    void *(*cr_i)(void *) = dlsym(h, "png_create_info_struct");
+    void (*ds_w)(void **, void **) = dlsym(h, "png_destroy_write_struct");
+    void (*ds_r)(void **, void **, void **) = dlsym(h, "png_destroy_read_struct");
+    void (*set_wfn)(void *, void *, void *, void *) = dlsym(h, "png_set_write_fn");
+    void (*set_rfn)(void *, void *, void *) = dlsym(h, "png_set_read_fn");
+    void (*set_ihdr)(void *, void *, uint32_t, uint32_t, int, int, int, int, int) = dlsym(h, "png_set_IHDR");
+    void (*w_info)(void *, void *) = dlsym(h, "png_write_info");
+    void (*w_img)(void *, uint8_t **) = dlsym(h, "png_write_image");
+    void (*w_end)(void *, void *) = dlsym(h, "png_write_end");
+    void (*r_info)(void *, void *) = dlsym(h, "png_read_info");
+    void (*r_img)(void *, uint8_t **) = dlsym(h, "png_read_image");
+    void (*r_end)(void *, void *) = dlsym(h, "png_read_end");
+    if (!access_ver || !cr_w || !cr_r || !cr_i || !ds_w || !ds_r || !set_wfn || !set_rfn ||
+        !set_ihdr || !w_info || !w_img || !w_end || !r_info || !r_img || !r_end) {
+        fprintf(stderr, "libpng dlsym failed\n"); return 1;
+    }
+
+    uint32_t v = access_ver();
+    char vstr[32];
+    snprintf(vstr, sizeof(vstr), "%u.%u.%u", v / 10000, (v / 100) % 100, v % 100);
+
+    const uint32_t W = 640, H = 480;
+    uint8_t *rgba = malloc((size_t)W * H * 4);
+    uint8_t *dec = malloc((size_t)W * H * 4);
+    uint8_t **rows = malloc(H * sizeof(uint8_t *));
+    uint8_t **drows = malloc(H * sizeof(uint8_t *));
+    for (uint32_t y = 0; y < H; y++) {
+        rows[y] = rgba + (size_t)y * W * 4;
+        drows[y] = dec + (size_t)y * W * 4;
+        for (uint32_t x = 0; x < W; x++) {
+            uint8_t *p = rows[y] + x * 4;
+            p[0] = (uint8_t)((x * 3 + y) & 255);
+            p[1] = (uint8_t)(((x ^ y) * 5) & 255);
+            p[2] = (uint8_t)((y * 2 + (x >> 2)) & 255);
+            p[3] = 255;
+        }
+    }
+
+    png_mem_t mem = { malloc(2 * 1024 * 1024), 0, 2 * 1024 * 1024, 0 };
+    g_png_io = &mem;
+
+    double t0 = now_ms();
+    for (int r = 0; r < 10; r++) {
+        mem.len = 0;
+        void *wp = cr_w(vstr, NULL, NULL, NULL);
+        void *wi = cr_i(wp);
+        set_wfn(wp, &mem, (void *)png_write_cb, (void *)png_flush_cb);
+        set_ihdr(wp, wi, W, H, 8, 6 /* RGBA */, 0, 0, 0);
+        w_info(wp, wi);
+        w_img(wp, rows);
+        w_end(wp, wi);
+        ds_w(&wp, &wi);
+    }
+    double t_enc = now_ms() - t0;
+
+    t0 = now_ms();
+    for (int r = 0; r < 30; r++) {
+        mem.pos = 0;
+        void *rp = cr_r(vstr, NULL, NULL, NULL);
+        void *ri = cr_i(rp);
+        set_rfn(rp, &mem, (void *)png_read_cb);
+        r_info(rp, ri);
+        r_img(rp, drows);
+        r_end(rp, ri);
+        ds_r(&rp, &ri, NULL);
+    }
+    double t_dec = now_ms() - t0;
+
+    if (memcmp(rgba, dec, (size_t)W * H * 4) != 0) {
+        fprintf(stderr, "libpng roundtrip mismatch!\n"); return 1;
+    }
+
+    printf("png[%s]: enc=%.2fms dec=%.2fms (png=%zuB)\n", dir, t_enc, t_dec, mem.len);
+    free(mem.buf); free(rows); free(drows); free(rgba); free(dec);
+    dlclose(h);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "/system/lib64";
     int rc = 0;
     rc |= bench_crypto(dir);
     rc |= bench_zlib(dir);
+    rc |= bench_png(dir);
     rc |= bench_lz4(dir);
     return rc;
 }
@@ -327,9 +439,8 @@ def compile_one(args):
     obj = out_dir / (str(src).replace("/", "_").lstrip("_") + ".o")
     extra = []
     if is_bcm:
+        # BCM must stay non-instrumented & non-split so FIPS HMAC boundaries stay exact.
         extra += ["-fno-function-sections", "-fno-data-sections"]
-        if mode == "use" and prof:
-            extra += [f"-fprofile-use={prof}"]
     else:
         if mode == "gen":
             if src.suffix != ".S":
@@ -401,6 +512,11 @@ build_c_lib() {
   case "$lib" in
     libz.so)
       local Z="$SRC/m5_zlib"
+      if [ ! -d "$Z" ] && [ -d "$SRC/aosp_zlib_main" ] && [ -f "$DIR/m5_zlib_132_compat.patch" ]; then
+        cp -a "$SRC/aosp_zlib_main" "$Z"
+        rm -rf "$Z/.git"
+        patch -d "$Z" -p1 < "$DIR/m5_zlib_132_compat.patch" >/dev/null
+      fi
       local Z_SRCS=(adler32.c adler32_simd.c compress.c cpu_features.c crc32.c crc32_simd.c crc_folding.c deflate.c gzclose.c gzlib.c gzread.c gzwrite.c infback.c inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c)
       for f in "${Z_SRCS[@]}"; do
         $CC $cf -DHAVE_HIDDEN -DZLIB_CONST -DCHROMIUM_ZLIB_NO_CASTAGNOLI \

@@ -14,7 +14,7 @@ diff --git a/block/ufs_bbr.c b/block/ufs_bbr.c
 new file mode 100644
 --- /dev/null
 +++ b/block/ufs_bbr.c
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,693 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * ufs_bbr - UFS 4.0 MCQ physical-aware block I/O scheduler (M4).
@@ -103,6 +103,7 @@ new file mode 100644
 +	u64 slc_last_ns;
 +	struct hrtimer slc_timer;
 +	bool slc_timer_armed;
++	bool dispatch_throttled;
 +
 +	/* Runtime tunables. */
 +	unsigned int bbr_enable;
@@ -199,7 +200,7 @@ new file mode 100644
 +	if (!ub->slc_timer_armed) {
 +		ub->slc_timer_armed = true;
 +		hrtimer_start(&ub->slc_timer, ns_to_ktime(UB_SLC_KICK_NS),
-+			      HRTIMER_MODE_REL);
++			      HRTIMER_MODE_REL_SOFT);
 +	}
 +}
 +
@@ -231,6 +232,10 @@ new file mode 100644
 +	ub_rq_set_priv(rq, UB_LANE_SYNC_READ, false, 0);
 +}
 +
++static void ub_account_complete_locked(struct ufs_bbr_data *ub,
++				       struct request *rq, u64 now,
++				       bool record_rtt);
++
 +static void ufs_bbr_insert_requests(struct blk_mq_hw_ctx *hctx,
 +				    struct list_head *list,
 +				    blk_insert_t insert_flags)
@@ -245,6 +250,9 @@ new file mode 100644
 +		enum ub_lane lane;
 +
 +		list_del_init(&rq->queuelist);
++		/* Re-inserted after driver BLK_STS_RESOURCE: release stale inflight count. */
++		if (ub_rq_inflight(rq))
++			ub_account_complete_locked(ub, rq, 0, false);
 +		if (insert_flags & BLK_MQ_INSERT_AT_HEAD) {
 +			lane = ub_classify_req(rq);
 +			ub_rq_set_priv(rq, lane, false, now);
@@ -285,6 +293,10 @@ new file mode 100644
 +	ub->inflight[lane]++;
 +	ub_rq_set_priv(rq, lane, true, now);
 +	ub->stat_disp[lane]++;
++#ifdef CONFIG_SCHED_CLASS_EXT
++	if (lane == UB_LANE_T0_READ)
++		atomic64_inc(&chaos_soc_ctrl.adios_t0_hits);
++#endif
 +	return rq;
 +}
 +
@@ -413,6 +425,7 @@ new file mode 100644
 +		rq = ub_pop_lane_locked(ub, UB_LANE_SYNC_READ, now);
 +
 +out:
++	ub->dispatch_throttled = (!rq && ub->nr_queued > 0);
 +	spin_unlock_irqrestore(&ub->lock, flags);
 +	return rq;
 +}
@@ -481,7 +494,9 @@ new file mode 100644
 +
 +	spin_lock_irqsave(&ub->lock, flags);
 +	ub_account_complete_locked(ub, rq, now ? now : ktime_get_ns(), true);
-+	need_kick = ub->nr_queued > 0;
++	need_kick = ub->dispatch_throttled && ub->nr_queued > 0;
++	if (need_kick)
++		ub->dispatch_throttled = false;
 +	spin_unlock_irqrestore(&ub->lock, flags);
 +
 +	if (need_kick)
@@ -536,7 +551,7 @@ new file mode 100644
 +	ub->slc_last_ns = ktime_get_ns();
 +
 +	hrtimer_setup(&ub->slc_timer, ub_slc_timer_fn, CLOCK_MONOTONIC,
-+		      HRTIMER_MODE_REL);
++		      HRTIMER_MODE_REL_SOFT);
 +
 +	blk_queue_flag_set(QUEUE_FLAG_SQ_SCHED, q);
 +	eq->elevator_data = ub;
@@ -566,11 +581,22 @@ new file mode 100644
 +				 const char *page, size_t count)	\
 +{									\
 +	struct ufs_bbr_data *ub = e->elevator_data;			\
++	unsigned long flags;						\
 +	unsigned int val;						\
 +	int ret = kstrtouint(page, 0, &val);				\
 +	if (ret)							\
 +		return ret;						\
-+	WRITE_ONCE(ub->name, clamp_t(unsigned int, val, (lo), (hi)));	\
++	val = clamp_t(unsigned int, val, (lo), (hi));			\
++	spin_lock_irqsave(&ub->lock, flags);				\
++	ub->name = val;							\
++	if (ub->min_write_depth > ub->max_write_depth)			\
++		ub->max_write_depth = ub->min_write_depth;		\
++	ub->write_cwnd = clamp_t(unsigned int, ub->write_cwnd,		\
++				 ub->min_write_depth,			\
++				 ub->max_write_depth);			\
++	ub->slc_tokens = min_t(s64, ub->slc_tokens,			\
++			       (s64)ub->slc_burst_mb * 1048576LL);	\
++	spin_unlock_irqrestore(&ub->lock, flags);			\
 +	return count;							\
 +}
 +
