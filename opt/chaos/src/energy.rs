@@ -66,8 +66,8 @@ pub const SM8750_C1_OPPS: &[OppPoint] = &[
 /// C1 @ 4.09 GHz (538.5 kEAS) ~ 2.05W/core => theta_c1 ~ 3.8 mW/kEAS;
 /// Screen-on idle baseline ~ 650 mW.
 pub const THETA_PRIOR: [f64; RLS_DIM] = [4.2, 3.8, 2800.0, 120.0, 650.0];
-const THETA_MIN: [f64; RLS_DIM] = [1.8, 1.8, 400.0, 30.0, 250.0];
-const THETA_MAX: [f64; RLS_DIM] = [10.0, 10.0, 8000.0, 600.0, 1600.0];
+const THETA_MIN: [f64; RLS_DIM] = [2.0, 2.0, 400.0, 30.0, 250.0];
+const THETA_MAX: [f64; RLS_DIM] = [6.8, 6.8, 7000.0, 500.0, 1800.0];
 const RLS_LAMBDA: f64 = 0.992;
 // OnePlus 13 2S fuel gauge has ~10 mA quantization (~88 mW LSB); R = sigma^2 = 100^2 mW^2.
 const RLS_MEAS_VAR: f64 = 10_000.0;
@@ -293,10 +293,16 @@ impl EnergyModel {
                 next_cov[i][j] = (self.cov[i][j] - k[i] * p_phi[j]) * inv_l;
             }
         }
+        // Bound diagonal covariance by RLS_INIT_VAR (prevents multi-hour idle windup) and
+        // enforce Cauchy-Schwarz off-diagonal stability so P stays positive-definite.
         for i in 0..RLS_DIM {
-            for j in i..RLS_DIM {
+            self.cov[i][i] = next_cov[i][i].clamp(1e-3, RLS_INIT_VAR[i]);
+        }
+        for i in 0..RLS_DIM {
+            for j in (i + 1)..RLS_DIM {
                 let sym = 0.5 * (next_cov[i][j] + next_cov[j][i]);
-                let capped = if i == j { sym.clamp(1e-3, 5e6) } else { sym.clamp(-5e6, 5e6) };
+                let lim = 0.85 * (self.cov[i][i] * self.cov[j][j]).sqrt();
+                let capped = sym.clamp(-lim, lim);
                 self.cov[i][j] = capped;
                 self.cov[j][i] = capped;
             }

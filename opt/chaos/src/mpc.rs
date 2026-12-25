@@ -9,7 +9,7 @@ use crate::energy::{freq_elasticity, EnergyModel, RLS_STATE_PATH};
 use crate::sensors::TickTelemetry;
 
 pub const MPC_LEASE_NS: u64 = 600_000_000; // 600 ms fail-safe lease
-pub const MPC_SOFT_SOC_TEMP_C: f64 = 72.0;
+pub const MPC_SOFT_SOC_TEMP_C: f64 = 78.0; // Oryon SM8750 bursts hit 70-75C with cool skin
 pub const MPC_SOFT_SKIN_TEMP_C: f64 = 42.0;
 const LAT_TARGET_RATE: f64 = 0.015; // Target <= 1.5% weighted T0 wakeups >= 500us
 
@@ -186,7 +186,7 @@ impl MpcController {
         self.prev_t_c1 = tel.therm.c1_max_c;
 
         // First-order thermal dynamics rollout over H=3 steps (0.3s) + power-to-heat drive.
-        let p_kw = (pred_mw / 1000.0).clamp(0.2, 14.0);
+        let p_kw = (pred_mw / 1000.0).clamp(0.2, 8.0);
         let mut pred_t_soc = tel.therm.c0_max_c.max(tel.therm.c1_max_c);
         let slope_soc = d_tc0.max(d_tc1);
         for _h in 0..3 {
@@ -640,10 +640,10 @@ mod tests {
             mpc.dual_lat
         );
 
-        // Inject thermal soak above 76C -> dual_therm must activate smooth C1/C0 derating.
+        // Inject thermal soak above 82C -> dual_therm must activate smooth C1/C0 derating.
         let mut hot = base_tel();
-        hot.therm.c0_max_c = 77.0;
-        hot.therm.c1_max_c = 79.0;
+        hot.therm.c0_max_c = 82.0;
+        hot.therm.c1_max_c = 84.0;
         hot.therm.skin_c = 44.5;
         let mut therm_lut = boosted;
         for i in 1..=15 {
