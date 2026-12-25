@@ -12,7 +12,7 @@
 | **M2** | **`rust_memcomp`** | 内核 Rust (`mm/rust_memcomp/`) | 纯 Rust 语义分层并行压缩内存引擎（Tier-0 扫描/熵预筛 + Tier-1 安全 LZ4 + 64 分片零分配去重 + Tier-2 ZSTD 自适应回缺页节流 + TDMA 帧窗避让） | 是 | **已完成编码与 6.18 Kbuild 双配置编译校验，待上机** |
 | **M3** | **Markov 预页表引擎** | 内核 `mm/` | 实时一阶/二阶页面转移马尔可夫图 + 异步 64KB `CONTPTE` 推测预读（TDMA 门控 + 命中率自阻尼） | 是 | **已完成补丁 `0041` 与 6.18 Kbuild 编译/洁净树校验，待上机** |
 | **M4** | **`ufs_bbr`** | 内核块层 (`block/`) | UFS 4.0 MCQ 物理感知块调度器（4 车道隔离 + T0 抢占 + SLC 令牌桶 + BBR 读 RTT 拥塞窗口 + TDMA 避让） | 是 | **已完成补丁 `0042` 与 6.18 Kbuild 编译/洁净树校验，待上机** |
-| **M5** | **用户态重型核心重铸** | Android 原生库 (`lib64/`) | `BoringSSL (libcrypto.so)` FIPS 完整版 + `libz.so`（Chromium SIMD + zlib 1.3.2 7 扩展符号）+ `libpng.so` + `liblz4.so`（`-mcpu=oryon-1` + Full-LTO + ExtTSP + 自动 FIPS HMAC 注入 + 实机 IR-PGO/ABBA 套件） | **否**（KSU 模块） | **已完成全部 4 库 Oryon-1+LTO 构建与 100% ABI/FIPS 校验，待连机跑 IR-PGO + ABBA 后热部署** |
+| **M5** | **用户态重型核心重铸** | Android 原生库 (`lib64/`) | `libz.so`（Chromium SIMD + zlib 1.3.2 7 扩展符号）+ `liblz4.so` 实机 IR-PGO + Full-LTO 验收热部署；`libcrypto.so`（FIPS 自检实机通过）与 `libpng.so` 按零回归原则保留在构建产物中不强推 | **否**（KSU 模块） | **已完成实机 IR-PGO + ABBA 验收，`libz.so`/`liblz4.so` 已部署至 KSU** |
 
 ---
 

@@ -352,11 +352,12 @@ static int bench_png(const char *dir) {
 
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "/system/lib64";
+    const char *only = argc > 2 ? argv[2] : "all";
     int rc = 0;
-    rc |= bench_crypto(dir);
-    rc |= bench_zlib(dir);
-    rc |= bench_png(dir);
-    rc |= bench_lz4(dir);
+    if (!strcmp(only, "all") || !strcmp(only, "libcrypto.so")) rc |= bench_crypto(dir);
+    if (!strcmp(only, "all") || !strcmp(only, "libz.so"))      rc |= bench_zlib(dir);
+    if (!strcmp(only, "all") || !strcmp(only, "libpng.so"))    rc |= bench_png(dir);
+    if (!strcmp(only, "all") || !strcmp(only, "liblz4.so"))    rc |= bench_lz4(dir);
     return rc;
 }
 EOF
@@ -562,32 +563,36 @@ if [ "$NO_PGO" = 1 ]; then
   exit 0
 fi
 
-echo "=== STAGE 1: BUILD PGO-INSTRUMENTED M5 LIBS ==="
-build_libcrypto gen "" "$USERLAND_OUT/pgo_libs"
+echo "=== STAGE 1: BUILD PGO-INSTRUMENTED M5 LIBS (libz, libpng, liblz4; libcrypto uses pure -O3 Full-LTO) ==="
 for lib in libz.so libpng.so liblz4.so; do
   build_c_lib gen "$lib" ""
 done
 
-echo "=== STAGE 1.5: COLLECT REAL SM8750 IR-PGO PROFILES ON DEVICE ==="
+echo "=== STAGE 1.5: COLLECT PER-LIBRARY ISOLATED SM8750 IR-PGO PROFILES ON DEVICE ==="
 adb_run shell "rm -rf /data/local/tmp/ul_m5 && mkdir -p /data/local/tmp/ul_m5"
 adb_run push "$WORK/bench_m5" /data/local/tmp/ul_m5/bench_m5 >/dev/null
-for lib in "${LIBS[@]}"; do
+for lib in libz.so libpng.so liblz4.so; do
   adb_run push "$USERLAND_OUT/pgo_libs/$lib" "/data/local/tmp/ul_m5/$lib" >/dev/null
 done
-adb_run shell "chmod 0755 /data/local/tmp/ul_m5/bench_m5 && LLVM_PROFILE_FILE=/data/local/tmp/ul_m5/m5_%m.profraw /data/local/tmp/ul_m5/bench_m5 /data/local/tmp/ul_m5"
-rm -f "$PGO_DIR"/m5_*.profraw "$PGO_DIR/m5.profdata"
-for rf in $(adb_run shell "ls /data/local/tmp/ul_m5/*.profraw" | tr -d '\r'); do
-  bn=$(basename "$rf")
-  adb_run pull "$rf" "$PGO_DIR/$bn" >/dev/null
+adb_run shell "chmod 0755 /data/local/tmp/ul_m5/bench_m5"
+for lib in libz.so libpng.so liblz4.so; do
+  tag="${lib%.so}"
+  rm -f "$PGO_DIR"/m5_"${tag}"_*.profraw "$PGO_DIR/m5_${tag}.profdata"
+  adb_run shell "rm -f /data/local/tmp/ul_m5/${tag}_*.profraw && LLVM_PROFILE_FILE=/data/local/tmp/ul_m5/${tag}_%m.profraw /data/local/tmp/ul_m5/bench_m5 /data/local/tmp/ul_m5 $lib"
+  for rf in $(adb_run shell "ls /data/local/tmp/ul_m5/${tag}_*.profraw" | tr -d '\r'); do
+    bn=$(basename "$rf")
+    adb_run pull "$rf" "$PGO_DIR/m5_$bn" >/dev/null
+  done
+  $PROFDATA merge -o "$PGO_DIR/m5_${tag}.profdata" "$PGO_DIR"/m5_"${tag}"_*.profraw
+  echo "  [profdata $lib] $($PROFDATA show "$PGO_DIR/m5_${tag}.profdata" | grep -E 'Total functions|Maximum function|Total count' | tr '\n' ' ')"
 done
 adb_run shell "rm -rf /data/local/tmp/ul_m5" >/dev/null
-$PROFDATA merge -o "$PGO_DIR/m5.profdata" "$PGO_DIR"/m5_*.profraw
-$PROFDATA show "$PGO_DIR/m5.profdata" | head -n 6
 
-echo "=== STAGE 2: BUILD FINAL ORYON-1 + IR-PGO + FULL-LTO + EXTTSP M5 LIBS ==="
-build_libcrypto use "$PGO_DIR/m5.profdata" "$OUT"
+echo "=== STAGE 2: BUILD FINAL ORYON-1 + PER-LIB IR-PGO + FULL-LTO + EXTTSP M5 LIBS ==="
+build_libcrypto use "" "$OUT"
 for lib in libz.so libpng.so liblz4.so; do
-  build_c_lib use "$lib" "$PGO_DIR/m5.profdata"
+  tag="${lib%.so}"
+  build_c_lib use "$lib" "$PGO_DIR/m5_${tag}.profdata"
 done
 
 echo "=== STAGE 3: PINNED-CORE ABBA BENCHMARK + FIPS SELF-TEST GATE (cpu6 + cpu2) ==="
