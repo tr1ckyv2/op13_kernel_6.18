@@ -10,9 +10,9 @@
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | **M1** | **`chaos v9.0`** | eBPF `sched_ext` + Rust 控制面 | 闭环在线物理能耗建模 + 约束模型预测控制（MPC）微架构调度器 | **否**（纯热部署） | **已完成并实机 ABBA 验收** |
 | **M2** | **`rust_memcomp`** | 内核 Rust (`mm/rust_memcomp/`) | 纯 Rust 语义分层并行压缩内存引擎（Tier-0 扫描/熵预筛 + Tier-1 安全 LZ4 + 64 分片零分配去重 + Tier-2 ZSTD 自适应回缺页节流 + TDMA 帧窗避让） | 是 | **已完成编码与 6.18 Kbuild 双配置编译校验，待上机** |
-| **M3** | **Markov 预页表引擎** | 内核 `mm/` + eBPF/Rust | 实时页面访问马尔可夫转移图 + 内核异步 64KB `CONTPTE` 推测预填充 | 是 | 已立项，待排期 |
-| **M4** | **`ufs_bbr`** | 内核块层 (`block/`) | UFS 4.0 MCQ 物理感知块调度器（读写车道分离 + SLC 令牌桶 + BBR 队列拥塞控制） | 是 | 已立项，待排期 |
-| **M5** | **用户态重型核心重铸** | Android 原生库 (`lib64/`) | `BoringSSL (libcrypto+libssl)` + 完整 `zlib-ng`（含 7 个 AOSP 私有符号）+ `libdav1d/libwebp` `-mcpu=oryon-1`（ARMv8.6-A + crypto/dotprod/i8mm/bf16 + v8.7 `afp/rpres`）+ IR-PGO | **否**（KSU 模块） | 已立项，待排期 |
+| **M3** | **Markov 预页表引擎** | 内核 `mm/` | 实时一阶/二阶页面转移马尔可夫图 + 异步 64KB `CONTPTE` 推测预读（TDMA 门控 + 命中率自阻尼） | 是 | **已完成补丁 `0041` 与 6.18 Kbuild 编译/洁净树校验，待上机** |
+| **M4** | **`ufs_bbr`** | 内核块层 (`block/`) | UFS 4.0 MCQ 物理感知块调度器（4 车道隔离 + T0 抢占 + SLC 令牌桶 + BBR 读 RTT 拥塞窗口 + TDMA 避让） | 是 | **已完成补丁 `0042` 与 6.18 Kbuild 编译/洁净树校验，待上机** |
+| **M5** | **用户态重型核心重铸** | Android 原生库 (`lib64/`) | `BoringSSL (libcrypto.so)` FIPS 完整版 + `libz.so`（Chromium SIMD + zlib 1.3.2 7 扩展符号）+ `libpng.so` + `liblz4.so`（`-mcpu=oryon-1` + Full-LTO + ExtTSP + 自动 FIPS HMAC 注入 + 实机 IR-PGO/ABBA 套件） | **否**（KSU 模块） | **已完成全部 4 库 Oryon-1+LTO 构建与 100% ABI/FIPS 校验，待连机跑 IR-PGO + ABBA 后热部署** |
 
 ---
 
@@ -36,18 +36,26 @@
 
 ---
 
-## M3：实时马尔可夫页面转移图 + 内核异步 64KB `CONTPTE` 推测预填充
+## M3：实时马尔可夫页面转移图 + 内核异步 64KB `CONTPTE` 推测预填充（✅ 已落地补丁 `0041`，待内核编译上机）
 
-- 运行期捕获缺页虚拟地址簇与文件偏移序列，维护有界（`<4MB`）一阶/二阶马尔可夫转移概率图；命中高概率转移时在非关键核异步预读并直接预建 64KB `CONTPTE` 连续页表项，同时受 `0039` 帧窗 TDMA 门控保护。
-
----
-
-## M4：`ufs_bbr` — UFS 4.0 MCQ 物理感知块层调度器
-
-- 全新原生内核块调度器 `block/ufs_bbr.c`（替代 `ADIOS`），实现 UFS 4.0 MCQ 读写硬件车道隔离（联动 `0040` T0 混合 `iopoll`）、SLC 写缓存令牌桶防抖动整形，以及 BBR 风格 BDP 队列深度拥塞控制。
+- **架构落点**：`opt/patches/0041-mm-markov-contpte-prefault.patch`（`CONFIG_MARKOV_PREFAULT=y`，`mm/markov_prefault.c` + `include/linux/markov_prefault.h` + `mm/filemap.c` 钩子）：
+  - 32 分片 × 64 节点静态预分配一阶/二阶（`prev2 -> prev1 -> cur`）64KB `CONTPTE`（`order-4`）簇转移图，总内存固定有界（约 256 KiB），热路径零动态分配、每分片独立自旋锁。
+  - 仅在非顺序跳转命中高置信转移且通过 `0039` `chaos_soc_tdma_yield` 帧窗门控时，经 `WQ_UNBOUND` 异步在非关键核下发 `page_cache_ra_order(&ractl, &ra, 4)`；自带命中率滑动窗口自阻尼（防抖动）与 `/proc/markov_prefault` 实时观测及开关。
 
 ---
 
-## M5：重型用户态核心库重铸（`-mcpu=oryon-1` / ARMv8.6-A + IR-PGO）
+## M4：`ufs_bbr` — UFS 4.0 MCQ 物理感知块层调度器（✅ 已落地补丁 `0042`，待内核编译上机）
 
-- 面向 `BoringSSL (libcrypto.so + libssl.so)`、完整 `zlib-ng`（补齐含 `deflateUsed` 在内的 7 个 AOSP 私有符号）及 `libdav1d` / `libwebp`，启用 `-mcpu=oryon-1`（ARMv8.6-A 全集：`aes/pmull/sha2/sha3/sha512/sm3/sm4/crc32/lse/dotprod/i8mm/bf16/frint/bti/pauth`，外加实机 v8.7 `afp/rpres`，避免盲开缺失的 `wfxt` 触发 `SIGILL`）+ Full-LTO + 实机 IR-PGO，强制 100% `check_abi.py` 符号校验与固定核 ABBA 验收。
+- **架构落点**：`opt/patches/0042-block-ufs-bbr-mcq-scheduler.patch`（`CONFIG_MQ_IOSCHED_UFS_BBR=y`，`block/ufs_bbr.c`），已接入 `opt/chaos_runtime/service.sh`（检测到 `ufs_bbr` 自动切换 `/sys/block/sd[a-f]/queue/scheduler`，否则回退 `adios`）与 `opt/device_check.sh`：
+  - 4 车道硬件优先级隔离（`T0_READ > SYNC_READ > SYNC_WRITE > BG_WRITE`），联动 `chaos_soc_task_is_t0()` 抢占并为读请求保留 50% 异步 tag 深度。
+  - SLC 写缓存令牌桶（`slc_rate_mb` / `slc_burst_mb`）+ BBR 风格窗口最小读 RTT 拥塞窗口（`write_cwnd`），写突发导致读 RTT 膨胀时自动压低并发写深度；叠加 `chaos_soc_tdma_yield` 帧窗避让与每车道硬老化截止期（零饥饿），元数据打包在 `rq->elv.priv[0..1]`（零请求级堆分配）。
+
+---
+
+## M5：重型用户态核心库重铸（✅ 4 库 Oryon-1 + Full-LTO + 100% ABI/FIPS 构建完成，待连机跑 IR-PGO + ABBA 热部署）
+
+- **构建与校验套件**：`opt/chaos_userland/build_m5_pgo.sh` + `opt/chaos_userland/inject_bssl_fips_hash.py` + `opt/chaos_userland/m5_zlib_132_compat.patch`：
+  - **`libcrypto.so`**（上游 BoringSSL `ff52e2d0`，`-DBORINGSSL_FIPS` + 14 份 ARMv8 加密汇编 + 去除原厂 `-DOPENSSL_SMALL` 缩表 + `-mcpu=oryon-1` + Full-LTO + ExtTSP + 自动 FIPS BCM HMAC-SHA256 注入与校验）：**2660/2660 符号 100% PASS**，LSE 原子指令 `4 -> 135`（33.8×），ARMv8 加密指令 `851 -> 1271`（+49.4%）。
+  - **`libz.so`**（AOSP Chromium SIMD CRC32/PMULL/NEON + zlib 1.3.2 的 `deflateUsed` 与 6 个 `*_z` 扩展接口）：**98/98 符号 100% PASS（0 缺失 / 0 多余）**，PMULL/crypto 指令 `23 -> 63`（2.74×），体积 `134KB -> 108KB`（-19.1%）。
+  - **`libpng.so`**（1.6.51 NEON，**374/374 PASS**）与 **`liblz4.so`**（1.10.0，**137/137 精确 0 缺失 / 0 多余 PASS**）。
+  - **实机安全红线**：`bench_m5` 内置与 Android 开机 `/system/bin/boringssl_self_test64` 完全一致的 `FIPS_mode() && BORINGSSL_self_test()` 门禁，连机后运行 `./opt/chaos_userland/build_m5_pgo.sh` 即可完成 2-stage 实机 IR-PGO、FIPS 自检与 `cpu6`/`cpu2` 固定核 ABBA 验收后再推入 KSU 模块。

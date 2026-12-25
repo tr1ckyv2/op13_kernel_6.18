@@ -1,0 +1,296 @@
+diff -ruN '--exclude=.git' a/compress.c b/compress.c
+--- a/compress.c	2026-12-25 23:04:13.473901740 +0800
++++ b/compress.c	2026-12-25 23:06:05.371518941 +0800
+@@ -1,5 +1,5 @@
+ /* compress.c -- compress a memory buffer
+- * Copyright (C) 1995-2005, 2014, 2016 Jean-loup Gailly, Mark Adler
++ * Copyright (C) 1995-2026 Jean-loup Gailly, Mark Adler
+  * For conditions of distribution and use, see copyright notice in zlib.h
+  */
+ 
+@@ -18,13 +18,19 @@
+      compress2 returns Z_OK if success, Z_MEM_ERROR if there was not enough
+    memory, Z_BUF_ERROR if there was not enough room in the output buffer,
+    Z_STREAM_ERROR if the level parameter is invalid.
++
++     The _z versions of the functions take size_t length arguments.
+ */
+-int ZEXPORT compress2(Bytef *dest, uLongf *destLen, const Bytef *source,
+-                      uLong sourceLen, int level) {
++int ZEXPORT compress2_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
++                        z_size_t sourceLen, int level) {
+     z_stream stream;
+     int err;
+     const uInt max = (uInt)-1;
+-    uLong left;
++    z_size_t left;
++
++    if ((sourceLen > 0 && source == NULL) ||
++        destLen == NULL || (*destLen > 0 && dest == NULL))
++        return Z_STREAM_ERROR;
+ 
+     left = *destLen;
+     *destLen = 0;
+@@ -43,23 +49,36 @@
+ 
+     do {
+         if (stream.avail_out == 0) {
+-            stream.avail_out = left > (uLong)max ? max : (uInt)left;
++            stream.avail_out = left > (z_size_t)max ? max : (uInt)left;
+             left -= stream.avail_out;
+         }
+         if (stream.avail_in == 0) {
+-            stream.avail_in = sourceLen > (uLong)max ? max : (uInt)sourceLen;
++            stream.avail_in = sourceLen > (z_size_t)max ? max :
++                                                          (uInt)sourceLen;
+             sourceLen -= stream.avail_in;
+         }
+         err = deflate(&stream, sourceLen ? Z_NO_FLUSH : Z_FINISH);
+     } while (err == Z_OK);
+ 
+-    *destLen = stream.total_out;
++    *destLen = (z_size_t)(stream.next_out - dest);
+     deflateEnd(&stream);
+     return err == Z_STREAM_END ? Z_OK : err;
+ }
+-
++int ZEXPORT compress2(Bytef *dest, uLongf *destLen, const Bytef *source,
++                      uLong sourceLen, int level) {
++    int ret;
++    z_size_t got = *destLen;
++    ret = compress2_z(dest, &got, source, sourceLen, level);
++    *destLen = (uLong)got;
++    return ret;
++}
+ /* ===========================================================================
+  */
++int ZEXPORT compress_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
++                       z_size_t sourceLen) {
++    return compress2_z(dest, destLen, source, sourceLen,
++                       Z_DEFAULT_COMPRESSION);
++}
+ int ZEXPORT compress(Bytef *dest, uLongf *destLen, const Bytef *source,
+                      uLong sourceLen) {
+     return compress2(dest, destLen, source, sourceLen, Z_DEFAULT_COMPRESSION);
+@@ -69,17 +88,12 @@
+      If the default memLevel or windowBits for deflateInit() is changed, then
+    this function needs to be updated.
+  */
++z_size_t ZEXPORT compressBound_z(z_size_t sourceLen) {
++    z_size_t bound = sourceLen + (sourceLen >> 12) + (sourceLen >> 14) +
++                     (sourceLen >> 25) + 13;
++    return bound < sourceLen ? (z_size_t)-1 : bound;
++}
+ uLong ZEXPORT compressBound(uLong sourceLen) {
+-    sourceLen = sourceLen + (sourceLen >> 12) + (sourceLen >> 14) +
+-                (sourceLen >> 25) + 13;
+-    /* FIXME(cavalcantii): usage of CRC32 Castagnoli as a hash function
+-     * for the hash table of symbols used for compression has a side effect
+-     * where for compression level [4, 5] it will increase the output buffer size
+-     * by 0.1% (i.e. less than 1%) for a high entropy input (i.e. random data).
+-     * To avoid a scenario where client code would fail, for safety we increase
+-     * the expected output size by 0.8% (i.e. 8x more than the worst scenario).
+-     * See: http://crbug.com/990489
+-     */
+-    sourceLen += sourceLen >> 7; // Equivalent to 1.0078125
+-    return sourceLen;
++    z_size_t bound = compressBound_z(sourceLen);
++    return (uLong)bound != bound ? (uLong)-1 : (uLong)bound;
+ }
+diff -ruN '--exclude=.git' a/deflate.c b/deflate.c
+--- a/deflate.c	2026-12-25 23:04:13.477378895 +0800
++++ b/deflate.c	2026-12-25 23:07:56.930623945 +0800
+@@ -1813,8 +1813,10 @@
+         s->high_water = s->strstart;
+ 
+     /* If the last block was written to next_out, then done. */
+-    if (last)
++    if (last) {
++        s->bi_used = 8;
+         return finish_done;
++    }
+ 
+     /* If flushing and all input has been consumed, then done. */
+     if (flush != Z_NO_FLUSH && flush != Z_FINISH &&
+@@ -1866,6 +1868,8 @@
+     }
+ 
+     /* We've done all we can with the available input and output. */
++    if (last)
++        s->bi_used = 8;
+     return last ? finish_started : need_more;
+ }
+ 
+@@ -2214,3 +2218,18 @@
+         FLUSH_BLOCK(s, 0);
+     return block_done;
+ }
++
++
++/* ========================================================================= */
++int ZEXPORT deflateUsed(z_streamp strm, int *bits) {
++    if (deflateStateCheck(strm)) return Z_STREAM_ERROR;
++    if (bits != Z_NULL)
++        *bits = strm->state->bi_used;
++    return Z_OK;
++}
++
++/* ========================================================================= */
++z_size_t ZEXPORT deflateBound_z(z_streamp strm, z_size_t sourceLen) {
++    uLong b = deflateBound(strm, (uLong)sourceLen);
++    return (z_size_t)b;
++}
+diff -ruN '--exclude=.git' a/deflate.h b/deflate.h
+--- a/deflate.h	2026-12-25 23:04:13.477378895 +0800
++++ b/deflate.h	2026-12-25 23:07:56.930300365 +0800
+@@ -266,6 +266,7 @@
+      * significant bits).
+      */
+     int bi_valid;
++    int bi_used;
+     /* Number of valid bits in bi_buf.  All bits above the last valid bit
+      * are always zero.
+      */
+diff -ruN '--exclude=.git' a/trees.c b/trees.c
+--- a/trees.c	2026-12-25 23:04:13.484113096 +0800
++++ b/trees.c	2026-12-25 23:07:56.930380442 +0800
+@@ -184,6 +184,7 @@
+     } else if (s->bi_valid > 0) {
+         put_byte(s, (Byte)s->bi_buf);
+     }
++    s->bi_used = ((s->bi_valid - 1) & 7) + 1;
+     s->bi_buf = 0;
+     s->bi_valid = 0;
+ #ifdef ZLIB_DEBUG
+@@ -466,6 +467,7 @@
+ 
+     s->bi_buf = 0;
+     s->bi_valid = 0;
++    s->bi_used = 0;
+ #ifdef ZLIB_DEBUG
+     s->compressed_len = 0L;
+     s->bits_sent = 0L;
+diff -ruN '--exclude=.git' a/uncompr.c b/uncompr.c
+--- a/uncompr.c	2026-12-25 23:04:13.484113096 +0800
++++ b/uncompr.c	2026-12-25 23:06:05.391303934 +0800
+@@ -1,5 +1,5 @@
+ /* uncompr.c -- decompress a memory buffer
+- * Copyright (C) 1995-2003, 2010, 2014, 2016 Jean-loup Gailly, Mark Adler
++ * Copyright (C) 1995-2026 Jean-loup Gailly, Mark Adler
+  * For conditions of distribution and use, see copyright notice in zlib.h
+  */
+ 
+@@ -23,24 +23,24 @@
+    memory, Z_BUF_ERROR if there was not enough room in the output buffer, or
+    Z_DATA_ERROR if the input data was corrupted, including if the input data is
+    an incomplete zlib stream.
++
++     The _z versions of the functions take size_t length arguments.
+ */
+-int ZEXPORT uncompress2(Bytef *dest, uLongf *destLen, const Bytef *source,
+-                        uLong *sourceLen) {
++int ZEXPORT uncompress2_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
++                          z_size_t *sourceLen) {
+     z_stream stream;
+     int err;
+     const uInt max = (uInt)-1;
+-    uLong len, left;
+-    Byte buf[1];    /* for detection of incomplete stream when *destLen == 0 */
++    z_size_t len, left;
++
++    if (sourceLen == NULL || (*sourceLen > 0 && source == NULL) ||
++        destLen == NULL || (*destLen > 0 && dest == NULL))
++        return Z_STREAM_ERROR;
+ 
+     len = *sourceLen;
+-    if (*destLen) {
+-        left = *destLen;
+-        *destLen = 0;
+-    }
+-    else {
+-        left = 1;
+-        dest = buf;
+-    }
++    left = *destLen;
++    if (left == 0 && dest == Z_NULL)
++        dest = (Bytef *)&stream.reserved;       /* next_out cannot be NULL */
+ 
+     stream.next_in = (z_const Bytef *)source;
+     stream.avail_in = 0;
+@@ -56,30 +56,46 @@
+ 
+     do {
+         if (stream.avail_out == 0) {
+-            stream.avail_out = left > (uLong)max ? max : (uInt)left;
++            stream.avail_out = left > (z_size_t)max ? max : (uInt)left;
+             left -= stream.avail_out;
+         }
+         if (stream.avail_in == 0) {
+-            stream.avail_in = len > (uLong)max ? max : (uInt)len;
++            stream.avail_in = len > (z_size_t)max ? max : (uInt)len;
+             len -= stream.avail_in;
+         }
+         err = inflate(&stream, Z_NO_FLUSH);
+     } while (err == Z_OK);
+ 
+-    *sourceLen -= len + stream.avail_in;
+-    if (dest != buf)
+-        *destLen = stream.total_out;
+-    else if (stream.total_out && err == Z_BUF_ERROR)
+-        left = 1;
++    /* Set len and left to the unused input data and unused output space. Set
++       *sourceLen to the amount of input consumed. Set *destLen to the amount
++       of data produced. */
++    len += stream.avail_in;
++    left += stream.avail_out;
++    *sourceLen -= len;
++    *destLen -= left;
+ 
+     inflateEnd(&stream);
+     return err == Z_STREAM_END ? Z_OK :
+            err == Z_NEED_DICT ? Z_DATA_ERROR  :
+-           err == Z_BUF_ERROR && left + stream.avail_out ? Z_DATA_ERROR :
++           err == Z_BUF_ERROR && len == 0 ? Z_DATA_ERROR :
+            err;
+ }
+-
++int ZEXPORT uncompress2(Bytef *dest, uLongf *destLen, const Bytef *source,
++                        uLong *sourceLen) {
++    int ret;
++    z_size_t got = *destLen, used = *sourceLen;
++    ret = uncompress2_z(dest, &got, source, &used);
++    *sourceLen = (uLong)used;
++    *destLen = (uLong)got;
++    return ret;
++}
++int ZEXPORT uncompress_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
++                         z_size_t sourceLen) {
++    z_size_t used = sourceLen;
++    return uncompress2_z(dest, destLen, source, &used);
++}
+ int ZEXPORT uncompress(Bytef *dest, uLongf *destLen, const Bytef *source,
+                        uLong sourceLen) {
+-    return uncompress2(dest, destLen, source, &sourceLen);
++    uLong used = sourceLen;
++    return uncompress2(dest, destLen, source, &used);
+ }
+diff -ruN '--exclude=.git' a/zlib.h b/zlib.h
+--- a/zlib.h	2026-12-25 23:04:13.484113096 +0800
++++ b/zlib.h	2026-12-25 23:07:56.930064360 +0800
+@@ -2023,6 +2023,16 @@
+ #  endif
+ #endif
+ 
++
++/* zlib 1.3.2 size_t & deflateUsed ABI compatibility (Android 17 libz.so) */
++ZEXTERN int ZEXPORT deflateUsed OF((z_streamp strm, int *bits));
++ZEXTERN z_size_t ZEXPORT deflateBound_z OF((z_streamp strm, z_size_t sourceLen));
++ZEXTERN int ZEXPORT compress_z OF((Bytef *dest, z_size_t *destLen, const Bytef *source, z_size_t sourceLen));
++ZEXTERN int ZEXPORT compress2_z OF((Bytef *dest, z_size_t *destLen, const Bytef *source, z_size_t sourceLen, int level));
++ZEXTERN z_size_t ZEXPORT compressBound_z OF((z_size_t sourceLen));
++ZEXTERN int ZEXPORT uncompress_z OF((Bytef *dest, z_size_t *destLen, const Bytef *source, z_size_t sourceLen));
++ZEXTERN int ZEXPORT uncompress2_z OF((Bytef *dest, z_size_t *destLen, const Bytef *source, z_size_t *sourceLen));
++
+ #ifdef __cplusplus
+ }
+ #endif

@@ -113,6 +113,11 @@ apply_sched() {
   for dev in /sys/block/sd[a-f]/queue/iostats; do
     [ -e "$dev" ] && w "$dev" 0
   done
+  for dev in /sys/block/sd[a-f]/queue/scheduler; do
+    if [ -r "$dev" ] && grep -qw ufs_bbr "$dev" 2>/dev/null; then
+      w "$dev" ufs_bbr
+    fi
+  done
 }
 
 tune_cg() {
@@ -211,7 +216,7 @@ snapshot() {
     echo "  thp=$(cat $THP/enabled 2>/dev/null) 16k=$(cat $THP/hugepages-16kB/enabled 2>/dev/null) 64k=$(cat $THP/hugepages-64kB/enabled 2>/dev/null) 2m=$(cat $THP/hugepages-2048kB/enabled 2>/dev/null)"
     echo "  mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) minfree=$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null) wm=$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null) dirty=$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)/$(cat /proc/sys/vm/dirty_background_ratio 2>/dev/null) memcomp_dedup=$(cat /sys/kernel/mm/memcomp/dedup_enable 2>/dev/null)"
     echo "  gpu min_mhz=$(cat /sys/class/kgsl/kgsl-3d0/min_clock_mhz 2>/dev/null) clk=$(cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>/dev/null) idle=$(cat /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null) busmon_min=$(cat /sys/class/devfreq/kgsl-busmon/min_freq 2>/dev/null)"
-    echo "  qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null) rps0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_cpus 2>/dev/null) rfc0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_flow_cnt 2>/dev/null) rq_aff=$(cat /sys/block/sd*/queue/rq_affinity 2>/dev/null | sort -u | tr '\n' ',') iostats=$(cat /sys/block/sd*/queue/iostats 2>/dev/null | sort -u | tr '\n' ',') lpm=$(cat /proc/oplus_lpm/oplus_irq_hook_on 2>/dev/null)/$(cat /proc/oplus_lpm/oplus_alarmtimer_hook_on 2>/dev/null)"
+    echo "  qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null) rps0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_cpus 2>/dev/null) rfc0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_flow_cnt 2>/dev/null) io_sched=$(cat /sys/block/sda/queue/scheduler 2>/dev/null | grep -oE '\[[^]]+\]') rq_aff=$(cat /sys/block/sd*/queue/rq_affinity 2>/dev/null | sort -u | tr '\n' ',') iostats=$(cat /sys/block/sd*/queue/iostats 2>/dev/null | sort -u | tr '\n' ',') lpm=$(cat /proc/oplus_lpm/oplus_irq_hook_on 2>/dev/null)/$(cat /proc/oplus_lpm/oplus_alarmtimer_hook_on 2>/dev/null)"
     echo "  uclamp top.ls=$(cat /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 2>/dev/null) disp.ls=$(cat /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null) touch.ls=$(cat /dev/cpuctl/touch/cpu.uclamp.latency_sensitive 2>/dev/null) cam.ls=$(cat /dev/cpuctl/camera-daemon/cpu.uclamp.latency_sensitive 2>/dev/null) lbg=$(cat /dev/cpuctl/l-background/cpu.uclamp.max 2>/dev/null) log=$(cat /dev/cpuctl/log/cpu.uclamp.max 2>/dev/null) dex=$(cat /dev/cpuctl/dex2oat/cpu.uclamp.max 2>/dev/null)"
     echo "  rt isa=$(getprop dalvik.vm.isa.arm64.features) re=$(getprop debug.renderengine.backend) traced=$(getprop persist.traced.enable) ostats=$(getprop init.svc.ostats_tpd) bt_hci=$(getprop persist.sys.oplus.bt.cache_hcilog_mode)/$(getprop persist.bluetooth.btsnooplogmode) gms=$(getprop persist.sys.oplus.gservicesRestricted)/$(getprop persist.sys.oplus.dns_proxyd)"
   } >> "$LOG" 2>&1
