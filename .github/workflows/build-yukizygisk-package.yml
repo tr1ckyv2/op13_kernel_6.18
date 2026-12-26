@@ -1,4 +1,4 @@
-name: Build YukiZygisk dev package with custom LKM
+name: Build YukiZygisk release package with custom LKM
 
 # YukiZygisk'un resmî paketi Viola imzası doğruladığı için özel LKM doğrudan
 # resmî ZIP'e konulamaz. Bu iş akışı:
@@ -6,8 +6,9 @@ name: Build YukiZygisk dev package with custom LKM
 #   2) özel LKM'yi self-hosted runner'da bu çekirdeğe karşı derler,
 #   3) kullanıcı alanını (zygiskd, yzctl, payload, WebUI) derleyip paketi
 #      geliştirme profiliyle imzalar.
-# Çıktı: YukiZygisk-v0.7.0-10238-dev-android17-6.18-kg6-arm64-v8a.zip
-# Not: Bu geliştirme imzalı bir pakettir; resmî upstream paketi değildir.
+# Çıktı: YukiZygisk-v0.7.0-10240-android17-6.18-kg6-arm64-v8a.zip
+# Not: Kendi imza anahtarıyla imzalanmış özel LKM'li pakettir; resmî upstream
+# paketinin LKM'si bu çekirdeğin struct module düzeniyle uyumsuzdur.
 on:
   workflow_dispatch: {}
 
@@ -18,7 +19,7 @@ concurrency:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   VIOLA_NDK_VERSION: "30.0.16248370"
-  YUKI_REF: "7d1f6beca109895f43a59ab19c759b46f09268a1"
+  YUKI_REF: "f0e6b1fbf6c26010e35fc16bba12e1465c16818a"
 
 jobs:
   prepare-dev:
@@ -96,6 +97,15 @@ jobs:
             echo "VIOLA_PUBLIC_KEY=$GITHUB_WORKSPACE/src/yukizygisk/build/dev-key/yukizygisk-dev-pub.asc"
           } >> "$GITHUB_ENV"
           echo "dev signing subkey: $sf"
+
+      - name: Remove development naming from package metadata
+        working-directory: src/yukizygisk
+        run: |
+          set -euo pipefail
+          sed -i 's/VERSION_NAME="${VERSION_NAME}-dev"/:/' build.sh
+          sed -i 's/YukiZygisk (Development)/YukiZygisk/g' build.sh
+          grep -q '|| :' build.sh
+          ! grep -q 'YukiZygisk (Development)' build.sh
 
       - name: Build Viola (dev profile) and public context
         working-directory: src/yukizygisk
@@ -286,6 +296,15 @@ jobs:
           print('dev context release_id:', c['release_id'], 'trust_id:', c['trust_id'], 'profile:', c['profile_name'])
           PY
 
+      - name: Remove development naming from package metadata
+        working-directory: src/yukizygisk
+        run: |
+          set -euo pipefail
+          sed -i 's/VERSION_NAME="${VERSION_NAME}-dev"/:/' build.sh
+          sed -i 's/YukiZygisk (Development)/YukiZygisk/g' build.sh
+          grep -q '|| :' build.sh
+          ! grep -q 'YukiZygisk (Development)' build.sh
+
       - name: Build userspace, sign manifest and package
         working-directory: src/yukizygisk
         env:
@@ -296,9 +315,9 @@ jobs:
             --viola-profile dev --viola-key "$VIOLA_KEY" \
             --viola-public-key "$VIOLA_PUBLIC_KEY" --ndk "$ANDROID_NDK_HOME"
 
-      - name: Upload dev package
+      - name: Upload package
         uses: actions/upload-artifact@v4
         with:
-          name: yukizygisk-dev-package
+          name: yukizygisk-package
           if-no-files-found: error
-          path: src/yukizygisk/build/out/YukiZygisk-*-dev-*.zip
+          path: src/yukizygisk/build/out/YukiZygisk-*.zip
