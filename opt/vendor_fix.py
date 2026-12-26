@@ -511,23 +511,6 @@ FIXES = [
      "static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
      "{\n\tif (!wiphy && dev_ptr)\n\t\twiphy = dev_ptr->wiphy;\n\tif (wiphy)\n\t\twiphy_unlock(wiphy);\n}\n#endif",
      "op13 fork: the wdev's wiphy"),
-    # ---- JlANBA 9dcbdbb: qcom-hv-haptics promoted every dev_dbg() to dev_err() under
-    # OPLUS_FEATURE_CHG_BASIC (thousands of vibration log lines); keep dev_dbg as debug and make the
-    # aac fill time line dev_dbg too. Runs on the SoC tree (build_soc, --only qcom-hv-haptics).
-    ("**/drivers/input/misc/qcom-hv-haptics.c",
-     "#ifdef OPLUS_FEATURE_CHG_BASIC\n"
-     "#undef dev_dbg\n"
-     "#define dev_dbg dev_err\n"
-     "#endif",
-     "#if 0 /* op13 fork: haptics dev_dbg stays debug, no tap spam (opt/vendor_fix.py) */\n"
-     "#undef dev_dbg\n"
-     "#define dev_dbg dev_err\n"
-     "#endif",
-     "op13 fork: haptics dev_dbg"),
-    ("**/drivers/input/misc/qcom-hv-haptics.c",
-     "\t\tdev_err(chip->dev, \"aac fill time %d\\n\", fill);",
-     "\t\tdev_dbg(chip->dev, \"aac fill time %d\\n\", fill);\t/* op13 fork: haptics aac fill */",
-     "op13 fork: haptics aac fill"),
 ]
 
 # (pattern, old, new, done): old is replaced at its first occurrence only (Jlanba/palazik used
