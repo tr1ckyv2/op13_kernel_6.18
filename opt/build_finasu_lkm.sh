@@ -18,7 +18,6 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 FINA_SRC=${1:-$ROOT/src/FinaSU}
 OUT_DIR=${2:-$ROOT/out/finasu-lkm}
-KSU_DIR=$FINA_SRC/kernel
 KO_NAME=android17-6.18_kernelsu.ko
 CHECK=$ROOT/opt/check_lkm.py
 
@@ -27,6 +26,10 @@ FINA_CERT_HASH=2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458
 
 fail() { echo "build_finasu_lkm: $*"; exit 1; }
 
+[ -d "$FINA_SRC/kernel" ] || fail "FinaSU kernel source missing: $FINA_SRC/kernel"
+# make -C src/common resolves M=/MO= relative to its own directory, so use an absolute path.
+FINA_SRC=$(cd "$FINA_SRC" && pwd)
+KSU_DIR=$FINA_SRC/kernel
 [ -f "$KSU_DIR/Kbuild" ] || fail "FinaSU kernel source missing: $KSU_DIR/Kbuild"
 [ -f "$CHECK" ] || fail "$CHECK missing"
 [ -f "$O/vmlinux" ] && [ -f "$O/Module.symvers" ] && [ -f "$O/include/config/kernel.release" ] \
