@@ -171,7 +171,8 @@ edit("drivers/android/binder/thread.rs",
      "            // op13 fork: EAGAIN is no error (opt/common_fix.py)\n"
      "            if ret.is_err() && ret != Err(EINTR) && ret != Err(EAGAIN) {\n"
      "                pr_warn_ratelimited!(\n"
-     "                    \"Read failure {:?} in pid:{}\\n\",\n")
+     "                    \"Read failure {:?} in pid:{}\\n\",\n",
+     done="ret != Err(EINTR) && ret != Err(EAGAIN)")
 
 # binder_debug 宏短路，避免无谓的 varargs 函数调用
 edit("drivers/android/binder.c",
