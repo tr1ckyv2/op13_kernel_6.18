@@ -58,9 +58,11 @@ apply_overlays() {
 }
 
 apply_thp() {
+  local m64=madvise
+  [ -e /proc/sys/vm/compact_target_order ] && m64=always
   w "$THP/enabled" madvise
   w "$THP/defrag" defer
-  for spec in 16:always 64:madvise 2048:madvise 32:never 128:never 256:never 512:never 1024:never; do
+  for spec in 16:always "64:$m64" 2048:madvise 32:never 128:never 256:never 512:never 1024:never; do
     w "$THP/hugepages-${spec%%:*}kB/enabled" "${spec##*:}"
   done
 }
@@ -71,7 +73,13 @@ apply_mm() {
   w /proc/sys/vm/dirty_ratio 10
   w /proc/sys/vm/dirty_background_ratio 3
   w /proc/sys/vm/page-cluster 0
-  w /proc/sys/vm/compaction_proactiveness 10
+  if [ -e /proc/sys/vm/compact_target_order ]; then
+    w /proc/sys/vm/compact_target_order 4
+    w /proc/sys/vm/watermark_boost_factor 5000
+    w /proc/sys/vm/compaction_proactiveness 25
+  else
+    w /proc/sys/vm/compaction_proactiveness 10
+  fi
   w /proc/sys/vm/stat_interval 5
   w /proc/sys/vm/max_map_count 262144
   w /sys/kernel/mm/lru_gen/enabled 0x0003
@@ -79,6 +87,10 @@ apply_mm() {
   w /proc/sys/vm/dirty_expire_centisecs 1000
   w /sys/kernel/mm/memcomp/dedup_enable 1
   w /sys/kernel/mm/memcomp/recomp_enable 0
+  w /sys/kernel/mm/memcomp/zstd_enable 1
+  w /sys/kernel/mm/memcomp/zstd_level 3
+  w /sys/kernel/mm/memcomp/rust_lz4_enable 1
+  w /sys/kernel/mm/memcomp/entropy_skip_enable 1
   w /sys/module/memcomp/parameters/max_stored_pct 50
 }
 
@@ -100,6 +112,11 @@ apply_sched() {
   done
   for dev in /sys/block/sd[a-f]/queue/iostats; do
     [ -e "$dev" ] && w "$dev" 0
+  done
+  for dev in /sys/block/sd[a-f]/queue/scheduler; do
+    if [ -r "$dev" ] && grep -qw ufs_bbr "$dev" 2>/dev/null; then
+      w "$dev" ufs_bbr
+    fi
   done
 }
 
@@ -127,7 +144,8 @@ apply_net() {
     w /proc/sys/net/core/default_qdisc fq
   fi
   w /proc/sys/net/ipv4/tcp_slow_start_after_idle 0
-  w /proc/sys/net/ipv4/tcp_ecn 3
+  # Keep passive ECN (2): active AccECN (3) adds 2x SYN timeout (~3s) on ECN-hostile cellular NATs.
+  w /proc/sys/net/ipv4/tcp_ecn 2
   w /proc/sys/net/ipv4/tcp_fastopen 3
   w /proc/sys/net/ipv4/tcp_notsent_lowat 131072
   w /proc/sys/net/core/rps_sock_flow_entries 32768
@@ -198,7 +216,7 @@ snapshot() {
     echo "  thp=$(cat $THP/enabled 2>/dev/null) 16k=$(cat $THP/hugepages-16kB/enabled 2>/dev/null) 64k=$(cat $THP/hugepages-64kB/enabled 2>/dev/null) 2m=$(cat $THP/hugepages-2048kB/enabled 2>/dev/null)"
     echo "  mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) minfree=$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null) wm=$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null) dirty=$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)/$(cat /proc/sys/vm/dirty_background_ratio 2>/dev/null) memcomp_dedup=$(cat /sys/kernel/mm/memcomp/dedup_enable 2>/dev/null)"
     echo "  gpu min_mhz=$(cat /sys/class/kgsl/kgsl-3d0/min_clock_mhz 2>/dev/null) clk=$(cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>/dev/null) idle=$(cat /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null) busmon_min=$(cat /sys/class/devfreq/kgsl-busmon/min_freq 2>/dev/null)"
-    echo "  qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null) rps0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_cpus 2>/dev/null) rfc0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_flow_cnt 2>/dev/null) rq_aff=$(cat /sys/block/sd*/queue/rq_affinity 2>/dev/null | sort -u | tr '\n' ',') iostats=$(cat /sys/block/sd*/queue/iostats 2>/dev/null | sort -u | tr '\n' ',') lpm=$(cat /proc/oplus_lpm/oplus_irq_hook_on 2>/dev/null)/$(cat /proc/oplus_lpm/oplus_alarmtimer_hook_on 2>/dev/null)"
+    echo "  qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null) rps0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_cpus 2>/dev/null) rfc0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_flow_cnt 2>/dev/null) io_sched=$(cat /sys/block/sda/queue/scheduler 2>/dev/null | grep -oE '\[[^]]+\]') rq_aff=$(cat /sys/block/sd*/queue/rq_affinity 2>/dev/null | sort -u | tr '\n' ',') iostats=$(cat /sys/block/sd*/queue/iostats 2>/dev/null | sort -u | tr '\n' ',') lpm=$(cat /proc/oplus_lpm/oplus_irq_hook_on 2>/dev/null)/$(cat /proc/oplus_lpm/oplus_alarmtimer_hook_on 2>/dev/null)"
     echo "  uclamp top.ls=$(cat /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 2>/dev/null) disp.ls=$(cat /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null) touch.ls=$(cat /dev/cpuctl/touch/cpu.uclamp.latency_sensitive 2>/dev/null) cam.ls=$(cat /dev/cpuctl/camera-daemon/cpu.uclamp.latency_sensitive 2>/dev/null) lbg=$(cat /dev/cpuctl/l-background/cpu.uclamp.max 2>/dev/null) log=$(cat /dev/cpuctl/log/cpu.uclamp.max 2>/dev/null) dex=$(cat /dev/cpuctl/dex2oat/cpu.uclamp.max 2>/dev/null)"
     echo "  rt isa=$(getprop dalvik.vm.isa.arm64.features) re=$(getprop debug.renderengine.backend) traced=$(getprop persist.traced.enable) ostats=$(getprop init.svc.ostats_tpd) bt_hci=$(getprop persist.sys.oplus.bt.cache_hcilog_mode)/$(getprop persist.bluetooth.btsnooplogmode) gms=$(getprop persist.sys.oplus.gservicesRestricted)/$(getprop persist.sys.oplus.dns_proxyd)"
   } >> "$LOG" 2>&1

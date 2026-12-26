@@ -38,7 +38,7 @@ on:
       memcomp:
         description: 'Experimental: memcomp replaces zram (anonymous/shmem pages are compressed in memory, no swap, lz4; removes 4 modules such as OnePlus hybridswap). Switching requires mode=full'
         type: boolean
-        default: false
+        default: true
       upload_image:
         description: 'Also upload the 96 MiB direct-flash image to GitHub artifacts; when unchecked, the image stays only in the runner k618-cache/out-runs/ directory'
         type: boolean
@@ -63,7 +63,7 @@ on:
           - thin
           - full
           - none
-        default: thin
+        default: full
 
 concurrency:
   group: kbuild-618
