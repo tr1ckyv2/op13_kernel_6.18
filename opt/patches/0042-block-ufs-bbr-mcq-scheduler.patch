@@ -1,0 +1,737 @@
+From: op13_kernel_6.18 <op13@local>
+Subject: [PATCH] block: add ufs_bbr UFS 4.0 MCQ physical-aware BBR+SLC I/O scheduler
+
+Adds native mq-iosched 'ufs_bbr' (CONFIG_MQ_IOSCHED_UFS_BBR):
+- 4-lane hardware isolation (T0_READ > SYNC_READ > SYNC_WRITE > BG_WRITE)
+  with chaos_soc_task_is_t0() preemption and 50% async tag reservation
+- SLC write-cache token bucket preventing TLC fold-back latency cliffs
+- BBR-style windowed read-RTT congestion window pacing concurrent writes
+- TDMA frame-window pacing + hard per-lane aging deadlines (zero starvation)
+- Zero per-request heap allocation (metadata packed in rq->elv.priv[0..1]).
+
+---
+diff --git a/block/ufs_bbr.c b/block/ufs_bbr.c
+new file mode 100644
+--- /dev/null
++++ b/block/ufs_bbr.c
+@@ -0,0 +1,693 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ufs_bbr - UFS 4.0 MCQ physical-aware block I/O scheduler (M4).
++ *
++ * Designed for Snapdragon 8 Elite (SM8750) UFS 4.0 MCQ storage:
++ *  - 4-lane hardware isolation: T0_READ > SYNC_READ > SYNC_WRITE > BG_WRITE
++ *    with chaos_soc_task_is_t0() interactive read preemption and tag reservation.
++ *  - SLC write-cache token bucket preventing background write bursts from
++ *    triggering TLC fold-back latency cliffs during foreground usage.
++ *  - BBR-style BDP queue congestion control: tracks windowed min read RTT and
++ *    dynamically adjusts concurrent write depth (cwnd) when RTT inflates.
++ *  - TDMA display frame-window pacing (chaos_soc_tdma_yield) for async writes
++ *    with strict per-lane aging deadlines so no I/O can ever starve.
++ *  - Zero per-request heap allocation (metadata packed into rq->elv.priv[0..1]).
++ */
++#include <linux/atomic.h>
++#include <linux/blkdev.h>
++#include <linux/blk-mq.h>
++#include <linux/chaos_soc.h>
++#include <linux/hrtimer.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/kstrtox.h>
++#include <linux/ktime.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++#include "blk.h"
++#include "blk-mq.h"
++#include "blk-mq-sched.h"
++#include "elevator.h"
++
++#define UB_VERSION		"1.0.0"
++
++enum ub_lane {
++	UB_LANE_T0_READ		= 0,
++	UB_LANE_SYNC_READ	= 1,
++	UB_LANE_SYNC_WRITE	= 2,
++	UB_LANE_BG_WRITE	= 3,
++	UB_NR_LANES		= 4,
++};
++
++/* Per-lane starvation deadlines (ns). */
++static const u64 ub_deadline_ns[UB_NR_LANES] = {
++	[UB_LANE_T0_READ]	=   8ULL * NSEC_PER_MSEC,
++	[UB_LANE_SYNC_READ]	=  32ULL * NSEC_PER_MSEC,
++	[UB_LANE_SYNC_WRITE]	= 120ULL * NSEC_PER_MSEC,
++	[UB_LANE_BG_WRITE]	= 400ULL * NSEC_PER_MSEC,
++};
++
++#define UB_RTT_WIN_NS		(10ULL * NSEC_PER_SEC)
++#define UB_SLC_KICK_NS		(2ULL * NSEC_PER_MSEC)
++#define UB_DEFAULT_SLC_RATE_MB	450U	/* Conservative sustained SLC budget */
++#define UB_DEFAULT_SLC_BURST_MB	64U
++#define UB_DEFAULT_MIN_WDEPTH	2U
++#define UB_DEFAULT_MAX_WDEPTH	16U
++#define UB_MAX_READ_BURST	16U	/* Yield to writes after 16 consecutive reads */
++
++/* Packed in rq->elv.priv[0]: bits [1:0]=lane, bit 2=inflight_tracked. */
++#define UB_PRIV_LANE_MASK	0x3UL
++#define UB_PRIV_INFLIGHT_BIT	(1UL << 2)
++
++struct ufs_bbr_data {
++	spinlock_t lock;
++	struct request_queue *q;
++	struct list_head head;			/* Emergency / at-head queue */
++	struct list_head lanes[UB_NR_LANES];
++	unsigned int queued[UB_NR_LANES];
++	unsigned int inflight[UB_NR_LANES];
++	unsigned int nr_queued;
++	unsigned int read_burst;
++	unsigned int async_depth;
++
++	/* BBR queue congestion state (protected by lock). */
++	u64 min_rd_rtt_ns;
++	u64 min_rd_rtt_ts;
++	u64 ewma_rd_rtt_ns;
++	u64 ewma_bw_kb_s;
++	unsigned int write_cwnd;
++
++	/* SLC write-cache token bucket (bytes, protected by lock). */
++	s64 slc_tokens;
++	u64 slc_last_ns;
++	struct hrtimer slc_timer;
++	bool slc_timer_armed;
++	bool dispatch_throttled;
++
++	/* Runtime tunables. */
++	unsigned int bbr_enable;
++	unsigned int slc_rate_mb;
++	unsigned int slc_burst_mb;
++	unsigned int min_write_depth;
++	unsigned int max_write_depth;
++
++	/* Live observability counters. */
++	u64 stat_disp[UB_NR_LANES];
++	u64 stat_aged;
++	u64 stat_bbr_throttled;
++	u64 stat_slc_throttled;
++	u64 stat_tdma_paced;
++};
++
++static inline enum ub_lane ub_classify_req(struct request *rq)
++{
++	blk_opf_t opf = rq->cmd_flags;
++	enum req_op op = req_op(rq);
++
++	if (op == REQ_OP_READ) {
++		if ((opf & (REQ_PRIO | REQ_META)) ||
++		    chaos_soc_task_is_t0(current))
++			return UB_LANE_T0_READ;
++		return UB_LANE_SYNC_READ;
++	}
++	if (op == REQ_OP_WRITE && !(opf & (REQ_SYNC | REQ_FUA | REQ_PREFLUSH | REQ_META)))
++		return UB_LANE_BG_WRITE;
++	if (op == REQ_OP_DISCARD || op == REQ_OP_WRITE_ZEROES)
++		return UB_LANE_BG_WRITE;
++	return UB_LANE_SYNC_WRITE;
++}
++
++static inline enum ub_lane ub_rq_lane(const struct request *rq)
++{
++	return (enum ub_lane)((unsigned long)rq->elv.priv[0] & UB_PRIV_LANE_MASK);
++}
++
++static inline bool ub_rq_inflight(const struct request *rq)
++{
++	return !!((unsigned long)rq->elv.priv[0] & UB_PRIV_INFLIGHT_BIT);
++}
++
++static inline void ub_rq_set_priv(struct request *rq, enum ub_lane lane,
++				  bool inflight, u64 ts_ns)
++{
++	unsigned long p0 = (unsigned long)lane |
++			   (inflight ? UB_PRIV_INFLIGHT_BIT : 0UL);
++	rq->elv.priv[0] = (void *)p0;
++	rq->elv.priv[1] = (void *)(unsigned long)ts_ns;
++}
++
++static inline u64 ub_rq_ts(const struct request *rq)
++{
++	return (u64)(unsigned long)rq->elv.priv[1];
++}
++
++static void ub_slc_refill_locked(struct ufs_bbr_data *ub, u64 now)
++{
++	u64 dt_ns;
++	s64 add, cap;
++
++	if (!ub->slc_last_ns || now <= ub->slc_last_ns) {
++		ub->slc_last_ns = now;
++		return;
++	}
++	dt_ns = min_t(u64, now - ub->slc_last_ns, NSEC_PER_SEC);
++	ub->slc_last_ns = now;
++
++	/* rate_mb * 1024 * 1024 bytes/s -> (rate_mb * 1048576 * dt_ns) / 1e9 */
++	add = (s64)div64_u64((u64)ub->slc_rate_mb * 1048576ULL * dt_ns,
++			     NSEC_PER_SEC);
++	cap = (s64)ub->slc_burst_mb * 1048576LL;
++	ub->slc_tokens = min_t(s64, ub->slc_tokens + add, cap);
++}
++
++static enum hrtimer_restart ub_slc_timer_fn(struct hrtimer *timer)
++{
++	struct ufs_bbr_data *ub = container_of(timer, struct ufs_bbr_data,
++					       slc_timer);
++	unsigned long flags;
++
++	spin_lock_irqsave(&ub->lock, flags);
++	ub->slc_timer_armed = false;
++	spin_unlock_irqrestore(&ub->lock, flags);
++
++	blk_mq_run_hw_queues(ub->q, true);
++	return HRTIMER_NORESTART;
++}
++
++static void ub_arm_slc_timer_locked(struct ufs_bbr_data *ub)
++{
++	if (!ub->slc_timer_armed) {
++		ub->slc_timer_armed = true;
++		hrtimer_start(&ub->slc_timer, ns_to_ktime(UB_SLC_KICK_NS),
++			      HRTIMER_MODE_REL_SOFT);
++	}
++}
++
++static void ub_update_depth(struct request_queue *q)
++{
++	struct ufs_bbr_data *ub = q->elevator->elevator_data;
++	unsigned int nr = q->nr_requests;
++
++	/* Reserve top 50% of MCQ tags for T0/Sync reads so async writes never block get_tag(). */
++	ub->async_depth = max_t(unsigned int, 2U, nr >> 1);
++	blk_mq_set_min_shallow_depth(q, 1);
++}
++
++static void ufs_bbr_depth_updated(struct request_queue *q)
++{
++	ub_update_depth(q);
++}
++
++static void ufs_bbr_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data)
++{
++	struct ufs_bbr_data *ub = data->q->elevator->elevator_data;
++
++	if (!op_is_sync(opf))
++		data->shallow_depth = READ_ONCE(ub->async_depth);
++}
++
++static void ufs_bbr_prepare_request(struct request *rq)
++{
++	ub_rq_set_priv(rq, UB_LANE_SYNC_READ, false, 0);
++}
++
++static void ub_account_complete_locked(struct ufs_bbr_data *ub,
++				       struct request *rq, u64 now,
++				       bool record_rtt);
++
++static void ufs_bbr_insert_requests(struct blk_mq_hw_ctx *hctx,
++				    struct list_head *list,
++				    blk_insert_t insert_flags)
++{
++	struct ufs_bbr_data *ub = hctx->queue->elevator->elevator_data;
++	u64 now = ktime_get_ns();
++	unsigned long flags;
++	struct request *rq, *next;
++
++	spin_lock_irqsave(&ub->lock, flags);
++	list_for_each_entry_safe(rq, next, list, queuelist) {
++		enum ub_lane lane;
++
++		list_del_init(&rq->queuelist);
++		/* Re-inserted after driver BLK_STS_RESOURCE: release stale inflight count. */
++		if (ub_rq_inflight(rq))
++			ub_account_complete_locked(ub, rq, 0, false);
++		if (insert_flags & BLK_MQ_INSERT_AT_HEAD) {
++			lane = ub_classify_req(rq);
++			ub_rq_set_priv(rq, lane, false, now);
++			rq->fifo_time = now;
++			list_add(&rq->queuelist, &ub->head);
++			ub->nr_queued++;
++			continue;
++		}
++
++		lane = ub_classify_req(rq);
++		ub_rq_set_priv(rq, lane, false, now);
++		rq->fifo_time = now + ub_deadline_ns[lane];
++		list_add_tail(&rq->queuelist, &ub->lanes[lane]);
++		ub->queued[lane]++;
++		ub->nr_queued++;
++	}
++	spin_unlock_irqrestore(&ub->lock, flags);
++}
++
++static bool ufs_bbr_has_work(struct blk_mq_hw_ctx *hctx)
++{
++	struct ufs_bbr_data *ub = hctx->queue->elevator->elevator_data;
++
++	return READ_ONCE(ub->nr_queued) > 0;
++}
++
++static struct request *ub_pop_lane_locked(struct ufs_bbr_data *ub,
++					  enum ub_lane lane, u64 now)
++{
++	struct request *rq;
++
++	rq = list_first_entry_or_null(&ub->lanes[lane], struct request, queuelist);
++	if (!rq)
++		return NULL;
++	list_del_init(&rq->queuelist);
++	ub->queued[lane]--;
++	ub->nr_queued--;
++	ub->inflight[lane]++;
++	ub_rq_set_priv(rq, lane, true, now);
++	ub->stat_disp[lane]++;
++#ifdef CONFIG_SCHED_CLASS_EXT
++	if (lane == UB_LANE_T0_READ)
++		atomic64_inc(&chaos_soc_ctrl.adios_t0_hits);
++#endif
++	return rq;
++}
++
++static inline bool ub_lane_expired(struct ufs_bbr_data *ub, enum ub_lane lane,
++				   u64 now)
++{
++	struct request *rq;
++
++	rq = list_first_entry_or_null(&ub->lanes[lane], struct request, queuelist);
++	return rq && now >= rq->fifo_time;
++}
++
++static struct request *ufs_bbr_dispatch_request(struct blk_mq_hw_ctx *hctx)
++{
++	struct ufs_bbr_data *ub = hctx->queue->elevator->elevator_data;
++	struct request *rq = NULL;
++	unsigned long flags;
++	u64 now = ktime_get_ns();
++	unsigned int rd_active, wr_inflight;
++
++	spin_lock_irqsave(&ub->lock, flags);
++
++	if (!ub->nr_queued)
++		goto out;
++
++	/* 1. Emergency / at-head requests always go first. */
++	if (!list_empty(&ub->head)) {
++		enum ub_lane lane;
++
++		rq = list_first_entry(&ub->head, struct request, queuelist);
++		list_del_init(&rq->queuelist);
++		ub->nr_queued--;
++		lane = ub_rq_lane(rq);
++		ub->inflight[lane]++;
++		ub_rq_set_priv(rq, lane, true, now);
++		ub->stat_disp[lane]++;
++		goto out;
++	}
++
++	/* 2. Starvation guard: expired write lanes bypass read priority & pacing. */
++	if (ub_lane_expired(ub, UB_LANE_SYNC_WRITE, now)) {
++		rq = ub_pop_lane_locked(ub, UB_LANE_SYNC_WRITE, now);
++		ub->read_burst = 0;
++		ub->stat_aged++;
++		goto out;
++	}
++	if (ub_lane_expired(ub, UB_LANE_BG_WRITE, now)) {
++		rq = ub_pop_lane_locked(ub, UB_LANE_BG_WRITE, now);
++		ub->read_burst = 0;
++		ub->stat_aged++;
++		goto out;
++	}
++
++	/* 3. Interactive T0 reads preempt everything (subject to bounded anti-starvation). */
++	if (ub->queued[UB_LANE_T0_READ] &&
++	    (ub->read_burst < UB_MAX_READ_BURST ||
++	     (!ub->queued[UB_LANE_SYNC_WRITE] && !ub->queued[UB_LANE_BG_WRITE]))) {
++		rq = ub_pop_lane_locked(ub, UB_LANE_T0_READ, now);
++		ub->read_burst++;
++		goto out;
++	}
++
++	/* 4. Normal synchronous reads preempt writes up to burst limit. */
++	if (ub->queued[UB_LANE_SYNC_READ] &&
++	    (ub->read_burst < UB_MAX_READ_BURST ||
++	     (!ub->queued[UB_LANE_SYNC_WRITE] && !ub->queued[UB_LANE_BG_WRITE]))) {
++		rq = ub_pop_lane_locked(ub, UB_LANE_SYNC_READ, now);
++		ub->read_burst++;
++		goto out;
++	}
++
++	/* Reset read burst counter when giving write lanes a turn. */
++	ub->read_burst = 0;
++
++	rd_active = ub->queued[UB_LANE_T0_READ] + ub->queued[UB_LANE_SYNC_READ] +
++		    ub->inflight[UB_LANE_T0_READ] + ub->inflight[UB_LANE_SYNC_READ];
++	wr_inflight = ub->inflight[UB_LANE_SYNC_WRITE] + ub->inflight[UB_LANE_BG_WRITE];
++
++	/* 5. Synchronous/metadata writes: never blocked by SLC bucket; lightly BBR-paced only under read load. */
++	if (ub->queued[UB_LANE_SYNC_WRITE]) {
++		if (!ub->bbr_enable || !rd_active ||
++		    wr_inflight < max_t(unsigned int, ub->write_cwnd, ub->min_write_depth)) {
++			rq = ub_pop_lane_locked(ub, UB_LANE_SYNC_WRITE, now);
++			goto out;
++		}
++		ub->stat_bbr_throttled++;
++	}
++
++	/* 6. Background writes & discards: TDMA + BBR cwnd + SLC token bucket paced. */
++	if (ub->queued[UB_LANE_BG_WRITE]) {
++		bool tdma_busy = chaos_soc_tdma_yield(CHAOS_TDMA_WB);
++
++		/* During active display frames with any inflight write, pace async BG writes. */
++		if (tdma_busy && (wr_inflight >= 1 || rd_active > 0)) {
++			ub->stat_tdma_paced++;
++			ub_arm_slc_timer_locked(ub);
++			goto out;
++		}
++
++		/* BBR congestion window: cap concurrent writes when reads are active or RTT inflated. */
++		if (ub->bbr_enable && wr_inflight >= ub->write_cwnd &&
++		    (rd_active > 0 || wr_inflight >= ub->max_write_depth)) {
++			ub->stat_bbr_throttled++;
++			goto out;
++		}
++
++		/* SLC token bucket: pace sustained BG write floods while reads are active. */
++		ub_slc_refill_locked(ub, now);
++		if (ub->slc_rate_mb > 0 && ub->slc_tokens < 0 &&
++		    (rd_active > 0 || wr_inflight >= ub->min_write_depth)) {
++			ub->stat_slc_throttled++;
++			ub_arm_slc_timer_locked(ub);
++			goto out;
++		}
++
++		rq = ub_pop_lane_locked(ub, UB_LANE_BG_WRITE, now);
++		if (rq && ub->slc_rate_mb > 0)
++			ub->slc_tokens -= (s64)blk_rq_bytes(rq);
++		goto out;
++	}
++
++	/* Fallback: if reads were held by burst limit and writes were throttled, dispatch read now. */
++	if (ub->queued[UB_LANE_T0_READ])
++		rq = ub_pop_lane_locked(ub, UB_LANE_T0_READ, now);
++	else if (ub->queued[UB_LANE_SYNC_READ])
++		rq = ub_pop_lane_locked(ub, UB_LANE_SYNC_READ, now);
++
++out:
++	ub->dispatch_throttled = (!rq && ub->nr_queued > 0);
++	spin_unlock_irqrestore(&ub->lock, flags);
++	return rq;
++}
++
++static void ub_account_complete_locked(struct ufs_bbr_data *ub,
++				       struct request *rq, u64 now,
++				       bool record_rtt)
++{
++	enum ub_lane lane = ub_rq_lane(rq);
++	u64 issue = ub_rq_ts(rq);
++
++	if (!ub_rq_inflight(rq))
++		return;
++	if (ub->inflight[lane])
++		ub->inflight[lane]--;
++	ub_rq_set_priv(rq, lane, false, 0);
++
++	if (!record_rtt)
++		return;
++
++	/* BBR read-RTT & BDP cwnd adaptation on read completions. */
++	if (lane == UB_LANE_T0_READ || lane == UB_LANE_SYNC_READ) {
++		u64 rtt = (issue && now > issue) ? (now - issue) : 0;
++
++		if (rtt >= 10000ULL && rtt <= 200ULL * NSEC_PER_MSEC) {
++			/* Windowed min read RTT (resets every 10s so aging drift never sticks). */
++			if (!ub->min_rd_rtt_ns || rtt < ub->min_rd_rtt_ns ||
++			    (now - ub->min_rd_rtt_ts) >= UB_RTT_WIN_NS) {
++				ub->min_rd_rtt_ns = rtt;
++				ub->min_rd_rtt_ts = now;
++			}
++			ub->ewma_rd_rtt_ns = ub->ewma_rd_rtt_ns
++				? ((ub->ewma_rd_rtt_ns * 7ULL + rtt) >> 3)
++				: rtt;
++
++			/* Estimate delivery bandwidth (KB/s) on >=16KB reads. */
++			if (blk_rq_bytes(rq) >= 16384U) {
++				u64 bw = div64_u64((u64)blk_rq_bytes(rq) * 1000000ULL,
++						   max_t(u64, rtt, 10000ULL));
++				ub->ewma_bw_kb_s = ub->ewma_bw_kb_s
++					? ((ub->ewma_bw_kb_s * 7ULL + bw) >> 3)
++					: bw;
++			}
++
++			/*
++			 * BBR queue-depth control law:
++			 *  - RTT > 1.5x min_rtt => queue standing delay detected -> shrink write_cwnd
++			 *  - RTT <= 1.25x min_rtt => clean UFS channel -> probe write_cwnd upward
++			 */
++			if (ub->ewma_rd_rtt_ns > (ub->min_rd_rtt_ns * 3ULL) >> 1) {
++				if (ub->write_cwnd > ub->min_write_depth)
++					ub->write_cwnd--;
++			} else if (ub->ewma_rd_rtt_ns <= (ub->min_rd_rtt_ns * 5ULL) >> 2) {
++				if (ub->write_cwnd < ub->max_write_depth)
++					ub->write_cwnd++;
++			}
++		}
++	}
++}
++
++static void ufs_bbr_completed_request(struct request *rq, u64 now)
++{
++	struct ufs_bbr_data *ub = rq->q->elevator->elevator_data;
++	unsigned long flags;
++	bool need_kick;
++
++	spin_lock_irqsave(&ub->lock, flags);
++	ub_account_complete_locked(ub, rq, now ? now : ktime_get_ns(), true);
++	need_kick = ub->dispatch_throttled && ub->nr_queued > 0;
++	if (need_kick)
++		ub->dispatch_throttled = false;
++	spin_unlock_irqrestore(&ub->lock, flags);
++
++	if (need_kick)
++		blk_mq_run_hw_queues(ub->q, true);
++}
++
++static void ufs_bbr_requeue_request(struct request *rq)
++{
++	struct ufs_bbr_data *ub = rq->q->elevator->elevator_data;
++	unsigned long flags;
++
++	spin_lock_irqsave(&ub->lock, flags);
++	ub_account_complete_locked(ub, rq, 0, false);
++	spin_unlock_irqrestore(&ub->lock, flags);
++}
++
++static void ufs_bbr_finish_request(struct request *rq)
++{
++	struct ufs_bbr_data *ub = rq->q->elevator->elevator_data;
++	unsigned long flags;
++
++	if (!ub_rq_inflight(rq))
++		return;
++	spin_lock_irqsave(&ub->lock, flags);
++	ub_account_complete_locked(ub, rq, 0, false);
++	spin_unlock_irqrestore(&ub->lock, flags);
++}
++
++static int ufs_bbr_init_sched(struct request_queue *q,
++			      struct elevator_queue *eq)
++{
++	struct ufs_bbr_data *ub;
++	int i;
++
++	ub = kvzalloc_node(sizeof(*ub), GFP_KERNEL, q->node);
++	if (!ub)
++		return -ENOMEM;
++
++	spin_lock_init(&ub->lock);
++	INIT_LIST_HEAD(&ub->head);
++	for (i = 0; i < UB_NR_LANES; i++)
++		INIT_LIST_HEAD(&ub->lanes[i]);
++
++	ub->q = q;
++	ub->bbr_enable = 1;
++	ub->slc_rate_mb = UB_DEFAULT_SLC_RATE_MB;
++	ub->slc_burst_mb = UB_DEFAULT_SLC_BURST_MB;
++	ub->min_write_depth = UB_DEFAULT_MIN_WDEPTH;
++	ub->max_write_depth = UB_DEFAULT_MAX_WDEPTH;
++	ub->write_cwnd = 8;
++	ub->slc_tokens = (s64)ub->slc_burst_mb * 1048576LL;
++	ub->slc_last_ns = ktime_get_ns();
++
++	hrtimer_setup(&ub->slc_timer, ub_slc_timer_fn, CLOCK_MONOTONIC,
++		      HRTIMER_MODE_REL_SOFT);
++
++	blk_queue_flag_set(QUEUE_FLAG_SQ_SCHED, q);
++	eq->elevator_data = ub;
++	q->elevator = eq;
++	ub_update_depth(q);
++	return 0;
++}
++
++static void ufs_bbr_exit_sched(struct elevator_queue *e)
++{
++	struct ufs_bbr_data *ub = e->elevator_data;
++
++	hrtimer_cancel(&ub->slc_timer);
++	kvfree(ub);
++}
++
++/* Sysfs tunables & telemetry under /sys/block/<dev>/queue/iosched/ */
++#define UB_SHOW_UINT(name)						\
++static ssize_t ub_##name##_show(struct elevator_queue *e, char *page)	\
++{									\
++	struct ufs_bbr_data *ub = e->elevator_data;			\
++	return sysfs_emit(page, "%u\n", READ_ONCE(ub->name));		\
++}
++
++#define UB_STORE_UINT(name, lo, hi)					\
++static ssize_t ub_##name##_store(struct elevator_queue *e,		\
++				 const char *page, size_t count)	\
++{									\
++	struct ufs_bbr_data *ub = e->elevator_data;			\
++	unsigned long flags;						\
++	unsigned int val;						\
++	int ret = kstrtouint(page, 0, &val);				\
++	if (ret)							\
++		return ret;						\
++	val = clamp_t(unsigned int, val, (lo), (hi));			\
++	spin_lock_irqsave(&ub->lock, flags);				\
++	ub->name = val;							\
++	if (ub->min_write_depth > ub->max_write_depth)			\
++		ub->max_write_depth = ub->min_write_depth;		\
++	ub->write_cwnd = clamp_t(unsigned int, ub->write_cwnd,		\
++				 ub->min_write_depth,			\
++				 ub->max_write_depth);			\
++	ub->slc_tokens = min_t(s64, ub->slc_tokens,			\
++			       (s64)ub->slc_burst_mb * 1048576LL);	\
++	spin_unlock_irqrestore(&ub->lock, flags);			\
++	return count;							\
++}
++
++UB_SHOW_UINT(bbr_enable)
++UB_STORE_UINT(bbr_enable, 0U, 1U)
++UB_SHOW_UINT(slc_rate_mb)
++UB_STORE_UINT(slc_rate_mb, 0U, 4096U)
++UB_SHOW_UINT(slc_burst_mb)
++UB_STORE_UINT(slc_burst_mb, 4U, 512U)
++UB_SHOW_UINT(min_write_depth)
++UB_STORE_UINT(min_write_depth, 1U, 32U)
++UB_SHOW_UINT(max_write_depth)
++UB_STORE_UINT(max_write_depth, 2U, 64U)
++
++static ssize_t ub_stats_show(struct elevator_queue *e, char *page)
++{
++	struct ufs_bbr_data *ub = e->elevator_data;
++	unsigned long flags;
++	u64 d0, d1, d2, d3, aged, bbr_th, slc_th, tdma_p;
++	u64 min_rtt, ewma_rtt, bw;
++	unsigned int cwnd, nr_q;
++	s64 slc_kb;
++
++	spin_lock_irqsave(&ub->lock, flags);
++	d0 = ub->stat_disp[UB_LANE_T0_READ];
++	d1 = ub->stat_disp[UB_LANE_SYNC_READ];
++	d2 = ub->stat_disp[UB_LANE_SYNC_WRITE];
++	d3 = ub->stat_disp[UB_LANE_BG_WRITE];
++	aged = ub->stat_aged;
++	bbr_th = ub->stat_bbr_throttled;
++	slc_th = ub->stat_slc_throttled;
++	tdma_p = ub->stat_tdma_paced;
++	min_rtt = ub->min_rd_rtt_ns / 1000ULL;
++	ewma_rtt = ub->ewma_rd_rtt_ns / 1000ULL;
++	bw = ub->ewma_bw_kb_s;
++	cwnd = ub->write_cwnd;
++	nr_q = ub->nr_queued;
++	slc_kb = ub->slc_tokens >> 10;
++	spin_unlock_irqrestore(&ub->lock, flags);
++
++	return sysfs_emit(page,
++			  "version %s\n"
++			  "disp_t0_read %llu\n"
++			  "disp_sync_read %llu\n"
++			  "disp_sync_write %llu\n"
++			  "disp_bg_write %llu\n"
++			  "aged_bypass %llu\n"
++			  "bbr_throttled %llu\n"
++			  "slc_throttled %llu\n"
++			  "tdma_paced %llu\n"
++			  "min_rd_rtt_us %llu\n"
++			  "ewma_rd_rtt_us %llu\n"
++			  "ewma_rd_bw_kbs %llu\n"
++			  "write_cwnd %u\n"
++			  "slc_tokens_kb %lld\n"
++			  "queued %u\n",
++			  UB_VERSION, d0, d1, d2, d3, aged, bbr_th, slc_th,
++			  tdma_p, min_rtt, ewma_rtt, bw, cwnd, slc_kb, nr_q);
++}
++
++#define UB_ATTR_RW(n) __ATTR(n, 0644, ub_##n##_show, ub_##n##_store)
++#define UB_ATTR_RO(n) __ATTR(n, 0444, ub_##n##_show, NULL)
++
++static struct elv_fs_entry ufs_bbr_attrs[] = {
++	UB_ATTR_RW(bbr_enable),
++	UB_ATTR_RW(slc_rate_mb),
++	UB_ATTR_RW(slc_burst_mb),
++	UB_ATTR_RW(min_write_depth),
++	UB_ATTR_RW(max_write_depth),
++	UB_ATTR_RO(stats),
++	__ATTR_NULL
++};
++
++static struct elevator_type ufs_bbr_sched = {
++	.ops = {
++		.init_sched		= ufs_bbr_init_sched,
++		.exit_sched		= ufs_bbr_exit_sched,
++		.depth_updated		= ufs_bbr_depth_updated,
++		.limit_depth		= ufs_bbr_limit_depth,
++		.prepare_request	= ufs_bbr_prepare_request,
++		.insert_requests	= ufs_bbr_insert_requests,
++		.dispatch_request	= ufs_bbr_dispatch_request,
++		.has_work		= ufs_bbr_has_work,
++		.completed_request	= ufs_bbr_completed_request,
++		.requeue_request	= ufs_bbr_requeue_request,
++		.finish_request		= ufs_bbr_finish_request,
++	},
++	.elevator_attrs = ufs_bbr_attrs,
++	.elevator_name = "ufs_bbr",
++	.elevator_owner = THIS_MODULE,
++};
++MODULE_ALIAS("mq-ufs-bbr-iosched");
++
++static int __init ufs_bbr_init(void)
++{
++	pr_info("ufs_bbr: UFS 4.0 MCQ BBR+SLC I/O scheduler %s registered\n",
++		UB_VERSION);
++	return elv_register(&ufs_bbr_sched);
++}
++
++static void __exit ufs_bbr_exit(void)
++{
++	elv_unregister(&ufs_bbr_sched);
++}
++
++module_init(ufs_bbr_init);
++module_exit(ufs_bbr_exit);
++
++MODULE_AUTHOR("op13_kernel_6.18");
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("UFS 4.0 MCQ physical-aware BBR+SLC block I/O scheduler");
+diff --git a/block/Kconfig.iosched b/block/Kconfig.iosched
+--- a/block/Kconfig.iosched
++++ b/block/Kconfig.iosched
+@@ -63,4 +63,13 @@
+ 	Enable some debugging help. Currently it exports additional stat
+ 	files in a cgroup which can be useful for debugging.
+ 
++
++config MQ_IOSCHED_UFS_BBR
++	tristate "UFS 4.0 MCQ physical-aware BBR+SLC I/O scheduler"
++	default y
++	help
++	  4-lane UFS 4.0 MCQ scheduler with T0 interactive read preemption,
++	  SLC write-cache token bucket, BBR-style read-RTT congestion window,
++	  and TDMA frame-window async write pacing.
++
+ endmenu
+diff --git a/block/Makefile b/block/Makefile
+--- a/block/Makefile
++++ b/block/Makefile
+@@ -25,5 +25,6 @@
+ bfq-y				:= bfq-iosched.o bfq-wf2q.o bfq-cgroup.o
+ obj-$(CONFIG_IOSCHED_BFQ)	+= bfq.o
++obj-$(CONFIG_MQ_IOSCHED_UFS_BBR)	+= ufs_bbr.o
+ 
+ obj-$(CONFIG_BLK_DEV_INTEGRITY) += bio-integrity.o blk-integrity.o t10-pi.o \
+ 				   bio-integrity-auto.o

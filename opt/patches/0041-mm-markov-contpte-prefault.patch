@@ -1,0 +1,695 @@
+From: op13_kernel_6.18 <op13@local>
+Subject: [PATCH] mm: add real-time Markov page-transition graph & async 64KB CONTPTE prefault engine
+
+Captures non-sequential 64KB (order-4 ARM64 ContPTE) file-fault jumps in a
+bounded 256 KiB 32-way sharded 1st/2nd-order Markov transition graph and
+dispatches TDMA-gated async page_cache_ra_order() prefetches on non-critical
+cores with self-verifying hit-rate damping (/proc/markov_prefault).
+
+---
+diff --git a/include/linux/markov_prefault.h b/include/linux/markov_prefault.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/markov_prefault.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_MARKOV_PREFAULT_H
++#define _LINUX_MARKOV_PREFAULT_H
++
++#include <linux/jump_label.h>
++#include <linux/types.h>
++
++struct file;
++
++#ifdef CONFIG_MARKOV_PREFAULT
++
++DECLARE_STATIC_KEY_TRUE(markov_prefault_key);
++void __markov_on_file_fault(struct file *file, pgoff_t index, bool major);
++
++static inline void markov_on_file_fault(struct file *file, pgoff_t index,
++					bool major)
++{
++	if (static_branch_likely(&markov_prefault_key))
++		__markov_on_file_fault(file, index, major);
++}
++
++#else
++
++static inline void markov_on_file_fault(struct file *file, pgoff_t index,
++					bool major)
++{
++}
++
++#endif /* CONFIG_MARKOV_PREFAULT */
++#endif /* _LINUX_MARKOV_PREFAULT_H */
+diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
+new file mode 100644
+--- /dev/null
++++ b/mm/markov_prefault.c
+@@ -0,0 +1,589 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Real-time 1st/2nd-order Markov page-transition graph & async 64KB CONTPTE
++ * speculative prefetch engine (M3).
++ *
++ * Captures non-sequential 64KB (order-4 ARM64 ContPTE) file-fault jumps that
++ * Linux's linear readahead misses (ELF .text, ART .oat/.vdex, APK, SQLite
++ * B-trees), stores them in a bounded 256 KiB 32-way sharded transition graph
++ * (zero per-fault allocation), and dispatches TDMA-gated async order-4
++ * page_cache_ra_order() prefetches on non-critical cores with live hit-rate
++ * self-damping.
++ */
++#include <linux/atomic.h>
++#include <linux/chaos_soc.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/hash.h>
++#include <linux/jiffies.h>
++#include <linux/kstrtox.h>
++#include <linux/markov_prefault.h>
++#include <linux/mm.h>
++#include <linux/pagemap.h>
++#include <linux/proc_fs.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#include "internal.h"
++
++#define MK_CONTPTE_ORDER	4U		/* 64KB ARM64 ContPTE */
++#define MK_CONTPTE_PAGES	(1UL << MK_CONTPTE_ORDER)
++#define MK_SHARDS		32U
++#define MK_SETS_PER_SHARD	32U
++#define MK_WAYS			4U		/* 32*32*4 = 4096 states (~256 KiB) */
++#define MK_EDGES		4U
++#define MK_HIST_SLOTS		128U		/* Per-tgid recent fault tracker */
++#define MK_SPEC_RING		64U		/* Recent speculative prefetches for hit verification */
++#define MK_MAX_INFLIGHT		16
++#define MK_STALE_NS		(500ULL * NSEC_PER_MSEC)
++#define MK_SPEC_TTL_NS		(5ULL * NSEC_PER_SEC)
++
++DEFINE_STATIC_KEY_TRUE(markov_prefault_key);
++
++struct mk_edge {
++	u32 dst_cluster;
++	u16 count;
++	u16 pad;
++};
++
++struct mk_node {
++	u64 key;
++	u32 total_hits;
++	u32 last_jiffies;
++	struct mk_edge edges[MK_EDGES];
++};
++
++struct mk_shard {
++	spinlock_t lock;
++	struct mk_node nodes[MK_SETS_PER_SHARD * MK_WAYS];
++};
++
++struct mk_tgid_hist {
++	pid_t tgid;
++	dev_t dev;
++	unsigned long ino;
++	u32 prev_cluster;
++	u32 prev2_cluster;
++	u64 last_ns;
++};
++
++struct mk_spec_slot {
++	dev_t dev;
++	unsigned long ino;
++	u32 cluster;
++	u32 hit;
++	u64 until_ns;
++};
++
++struct mk_ra_job {
++	struct work_struct work;
++	struct file *file;
++	pgoff_t dst_pgoff;
++	u32 dst_cluster;
++};
++
++static struct mk_shard *mk_shards;
++static struct mk_tgid_hist mk_hist[MK_HIST_SLOTS];
++static struct mk_spec_slot mk_spec_ring[MK_SPEC_RING];
++static atomic_t mk_spec_idx = ATOMIC_INIT(0);
++static atomic_t mk_inflight = ATOMIC_INIT(0);
++static struct workqueue_struct *mk_wq;
++
++static unsigned int mk_min_hits = 3;
++static unsigned int mk_min_conf_pct = 55;
++static unsigned int mk_damped_conf_pct = 75;
++
++static atomic64_t mk_stat_faults = ATOMIC64_INIT(0);
++static atomic64_t mk_stat_nonseq = ATOMIC64_INIT(0);
++static atomic64_t mk_stat_pred_2nd = ATOMIC64_INIT(0);
++static atomic64_t mk_stat_pred_1st = ATOMIC64_INIT(0);
++static atomic64_t mk_stat_issued = ATOMIC64_INIT(0);
++static atomic64_t mk_stat_cached = ATOMIC64_INIT(0);
++static atomic64_t mk_stat_useful = ATOMIC64_INIT(0);
++static atomic64_t mk_stat_tdma_yields = ATOMIC64_INIT(0);
++static atomic64_t mk_stat_dropped_busy = ATOMIC64_INIT(0);
++
++static inline u64 mk_hash_key(dev_t dev, unsigned long ino, u32 cluster,
++			      u32 ctx_delta)
++{
++	u64 h = ((u64)dev << 32) ^ (u64)ino;
++
++	h = (h ^ ((u64)cluster << 17) ^ ((u64)ctx_delta << 41)) *
++	    0x9e3779b97f4a7c15ULL;
++	h ^= h >> 30;
++	h *= 0xbf58476d1ce4e5b9ULL;
++	h ^= h >> 27;
++	return h ? h : 1ULL;
++}
++
++static void mk_spec_record(dev_t dev, unsigned long ino, u32 cluster)
++{
++	u32 idx = (u32)atomic_inc_return(&mk_spec_idx) & (MK_SPEC_RING - 1);
++	u64 until = ktime_get_ns() + MK_SPEC_TTL_NS;
++
++	WRITE_ONCE(mk_spec_ring[idx].until_ns, 0);
++	smp_wmb();
++	WRITE_ONCE(mk_spec_ring[idx].dev, dev);
++	WRITE_ONCE(mk_spec_ring[idx].ino, ino);
++	WRITE_ONCE(mk_spec_ring[idx].cluster, cluster);
++	WRITE_ONCE(mk_spec_ring[idx].hit, 0);
++	smp_wmb();
++	WRITE_ONCE(mk_spec_ring[idx].until_ns, until);
++}
++
++static void mk_spec_check_hit(dev_t dev, unsigned long ino, u32 cluster, u64 now)
++{
++	u32 i;
++
++	if (!atomic_read(&mk_spec_idx))
++		return;
++	for (i = 0; i < MK_SPEC_RING; i++) {
++		u64 until = READ_ONCE(mk_spec_ring[i].until_ns);
++
++		if (until <= now || READ_ONCE(mk_spec_ring[i].hit))
++			continue;
++		smp_rmb();
++		if (READ_ONCE(mk_spec_ring[i].cluster) == cluster &&
++		    READ_ONCE(mk_spec_ring[i].ino) == ino &&
++		    READ_ONCE(mk_spec_ring[i].dev) == dev) {
++			if (!xchg(&mk_spec_ring[i].hit, 1))
++				atomic64_inc(&mk_stat_useful);
++			return;
++		}
++	}
++}
++
++/* Learn one edge (src_key -> dst_cluster) inside a single 4-way set. */
++static void mk_graph_learn(u64 src_key, u32 dst_cluster)
++{
++	u32 s_idx = (u32)(src_key & (MK_SHARDS - 1));
++	u32 set_base = (u32)((src_key >> 5) & (MK_SETS_PER_SHARD - 1)) * MK_WAYS;
++	struct mk_shard *sh = &mk_shards[s_idx];
++	struct mk_node *node = NULL, *victim = NULL;
++	unsigned long flags;
++	u32 now_j = (u32)jiffies;
++	u32 i, worst_age = 0;
++
++	spin_lock_irqsave(&sh->lock, flags);
++	for (i = 0; i < MK_WAYS; i++) {
++		struct mk_node *n = &sh->nodes[set_base + i];
++
++		if (n->key == src_key) {
++			node = n;
++			break;
++		}
++		if (!n->key) {
++			if (!victim || victim->key)
++				victim = n;
++		} else if (!victim ||
++			   (victim->key && (now_j - n->last_jiffies) > worst_age)) {
++			worst_age = now_j - n->last_jiffies;
++			victim = n;
++		}
++	}
++
++	if (!node) {
++		node = victim;
++		memset(node, 0, sizeof(*node));
++		node->key = src_key;
++	}
++
++	node->last_jiffies = now_j;
++	node->total_hits++;
++
++	/* Decay counts periodically so the Markov model tracks phase changes live. */
++	if (unlikely(node->total_hits >= 256)) {
++		u32 sum = 0;
++
++		for (i = 0; i < MK_EDGES; i++) {
++			node->edges[i].count >>= 1;
++			sum += node->edges[i].count;
++		}
++		node->total_hits = sum + 1;
++	}
++
++	/* Update existing edge or replace weakest slot. */
++	{
++		u32 min_i = 0;
++		u16 min_c = U16_MAX;
++		bool found = false;
++
++		for (i = 0; i < MK_EDGES; i++) {
++			if (node->edges[i].count &&
++			    node->edges[i].dst_cluster == dst_cluster) {
++				if (node->edges[i].count < 255)
++					node->edges[i].count++;
++				found = true;
++				break;
++			}
++			if (node->edges[i].count < min_c) {
++				min_c = node->edges[i].count;
++				min_i = i;
++			}
++		}
++		if (!found) {
++			node->edges[min_i].dst_cluster = dst_cluster;
++			node->edges[min_i].count = 1;
++		}
++	}
++	spin_unlock_irqrestore(&sh->lock, flags);
++}
++
++/* Query highest-confidence next 64KB cluster from src_key. */
++static bool mk_graph_predict(u64 src_key, u32 min_hits, u32 min_conf,
++			     u32 *dst_out)
++{
++	u32 s_idx = (u32)(src_key & (MK_SHARDS - 1));
++	u32 set_base = (u32)((src_key >> 5) & (MK_SETS_PER_SHARD - 1)) * MK_WAYS;
++	struct mk_shard *sh = &mk_shards[s_idx];
++	unsigned long flags;
++	bool hit = false;
++	u32 i;
++
++	spin_lock_irqsave(&sh->lock, flags);
++	for (i = 0; i < MK_WAYS; i++) {
++		struct mk_node *n = &sh->nodes[set_base + i];
++
++		if (n->key != src_key)
++			continue;
++		if (n->total_hits >= min_hits) {
++			u32 best_dst = 0;
++			u16 best_cnt = 0;
++			u32 e;
++
++			for (e = 0; e < MK_EDGES; e++) {
++				if (n->edges[e].count > best_cnt) {
++					best_cnt = n->edges[e].count;
++					best_dst = n->edges[e].dst_cluster;
++				}
++			}
++			if (best_cnt >= min_hits &&
++			    (u32)best_cnt * 100U >= n->total_hits * min_conf) {
++				*dst_out = best_dst;
++				hit = true;
++			}
++		}
++		break;
++	}
++	spin_unlock_irqrestore(&sh->lock, flags);
++	return hit;
++}
++
++static void mk_ra_work_fn(struct work_struct *work)
++{
++	struct mk_ra_job *job = container_of(work, struct mk_ra_job, work);
++	struct file *file = job->file;
++	struct inode *inode = file_inode(file);
++	struct address_space *mapping = file->f_mapping;
++	loff_t isize;
++	pgoff_t max_idx;
++
++	if (chaos_soc_tdma_yield(CHAOS_TDMA_KSWAPD)) {
++		atomic64_inc(&mk_stat_tdma_yields);
++		goto out;
++	}
++
++	isize = i_size_read(inode);
++	if (isize <= 0)
++		goto out;
++	max_idx = (pgoff_t)((isize - 1) >> PAGE_SHIFT);
++	if (job->dst_pgoff > max_idx)
++		goto out;
++
++	/* Skip if target cluster was already faulted in while queued. */
++	{
++		struct folio *f = filemap_get_folio(mapping, job->dst_pgoff);
++
++		if (!IS_ERR(f)) {
++			folio_put(f);
++			atomic64_inc(&mk_stat_cached);
++			goto out;
++		}
++	}
++
++	/*
++	 * Stack-local file_ra_state avoids racing on shared file->f_ra.
++	 * page_cache_ra_order() acquires filemap_invalidate_lock_shared() +
++	 * memalloc_nofs_save() internally and allocates a 64KB ContPTE folio
++	 * when mapping_large_folio_support() is true (graceful order-0 fallback).
++	 */
++	{
++		struct file_ra_state ra = {
++			.start = job->dst_pgoff,
++			.size = MK_CONTPTE_PAGES,
++			.async_size = 0,
++			.ra_pages = MK_CONTPTE_PAGES,
++			.order = MK_CONTPTE_ORDER,
++		};
++		DEFINE_READAHEAD(ractl, file, &ra, mapping, job->dst_pgoff);
++
++		mk_spec_record(inode->i_sb->s_dev, inode->i_ino, job->dst_cluster);
++		page_cache_ra_order(&ractl, &ra);
++		atomic64_inc(&mk_stat_issued);
++	}
++
++out:
++	fput(file);
++	kfree(job);
++	atomic_dec(&mk_inflight);
++}
++
++static inline u32 mk_effective_conf_pct(void)
++{
++	u64 issued = (u64)atomic64_read(&mk_stat_issued);
++	u64 useful = (u64)atomic64_read(&mk_stat_useful);
++	u32 base = READ_ONCE(mk_min_conf_pct);
++
++	/* Self-damping: raise bar if hit rate drops below 15% after warmup. */
++	if (issued >= 64 && useful * 100ULL < issued * 15ULL)
++		return max_t(u32, base, READ_ONCE(mk_damped_conf_pct));
++	return base;
++}
++
++void __markov_on_file_fault(struct file *file, pgoff_t index, bool major)
++{
++	struct inode *inode;
++	struct address_space *mapping;
++	dev_t dev;
++	unsigned long ino;
++	u32 cur_cl, prev_cl, prev2_cl, dst_cl = 0;
++	u64 now;
++	bool valid_prev = false, valid_prev2 = false;
++	struct mk_tgid_hist *h;
++
++	if (unlikely(!mk_shards || !mk_wq || !file))
++		return;
++	inode = file_inode(file);
++	if (unlikely(!S_ISREG(inode->i_mode)))
++		return;
++	mapping = file->f_mapping;
++	if (unlikely(!mapping || (!mapping->a_ops->readahead &&
++				  !mapping->a_ops->read_folio) ||
++		     READ_ONCE(file->f_ra.ra_pages) == 0))
++		return;
++
++	if (unlikely((index >> MK_CONTPTE_ORDER) > U32_MAX))
++		return;
++
++	dev = inode->i_sb->s_dev;
++	ino = inode->i_ino;
++	cur_cl = (u32)(index >> MK_CONTPTE_ORDER);
++	now = ktime_get_ns();
++
++	/* Verify useful hits on cached minor faults too (O(64) L1-hot scan). */
++	mk_spec_check_hit(dev, ino, cur_cl, now);
++	if (!major)
++		return;
++
++	atomic64_inc(&mk_stat_faults);
++
++	/* Lockless per-tgid bucket update (benign race across threads of same tgid). */
++	h = &mk_hist[(u32)current->tgid & (MK_HIST_SLOTS - 1)];
++	if (READ_ONCE(h->tgid) == current->tgid &&
++	    READ_ONCE(h->dev) == dev &&
++	    READ_ONCE(h->ino) == ino &&
++	    now > READ_ONCE(h->last_ns) &&
++	    (now - READ_ONCE(h->last_ns)) <= MK_STALE_NS) {
++		prev_cl = READ_ONCE(h->prev_cluster);
++		prev2_cl = READ_ONCE(h->prev2_cluster);
++		if (prev_cl != cur_cl) {
++			valid_prev = true;
++			valid_prev2 = (prev2_cl != U32_MAX && prev2_cl != prev_cl);
++		}
++	} else {
++		prev_cl = U32_MAX;
++		prev2_cl = U32_MAX;
++	}
++
++	WRITE_ONCE(h->tgid, current->tgid);
++	WRITE_ONCE(h->dev, dev);
++	WRITE_ONCE(h->ino, ino);
++	WRITE_ONCE(h->prev2_cluster, prev_cl);
++	WRITE_ONCE(h->prev_cluster, cur_cl);
++	WRITE_ONCE(h->last_ns, now);
++
++	/*
++	 * Ignore sequential +1 64KB advances (Linux linear readahead handles them).
++	 * Learn non-sequential jumps into both 1st-order and 2nd-order graphs.
++	 */
++	if (valid_prev && cur_cl != prev_cl + 1U) {
++		u64 k1 = mk_hash_key(dev, ino, prev_cl, 0);
++
++		atomic64_inc(&mk_stat_nonseq);
++		mk_graph_learn(k1, cur_cl);
++		if (valid_prev2) {
++			u32 d = (prev_cl - prev2_cl) | 1U;
++			u64 k2 = mk_hash_key(dev, ino, prev_cl, d);
++
++			mk_graph_learn(k2, cur_cl);
++		}
++	}
++
++	/* Predict next non-sequential 64KB cluster (2nd-order preferred over 1st-order). */
++	{
++		u32 mh = READ_ONCE(mk_min_hits);
++		u32 mc = mk_effective_conf_pct();
++		bool predicted = false;
++
++		if (valid_prev) {
++			u32 d = (cur_cl - prev_cl) | 1U;
++			u64 q2 = mk_hash_key(dev, ino, cur_cl, d);
++
++			if (mk_graph_predict(q2, mh, mc, &dst_cl)) {
++				atomic64_inc(&mk_stat_pred_2nd);
++				predicted = true;
++			}
++		}
++		if (!predicted) {
++			u64 q1 = mk_hash_key(dev, ino, cur_cl, 0);
++
++			if (mk_graph_predict(q1, mh, mc, &dst_cl)) {
++				atomic64_inc(&mk_stat_pred_1st);
++				predicted = true;
++			}
++		}
++		if (!predicted || dst_cl == cur_cl || dst_cl == cur_cl + 1U)
++			return;
++	}
++
++	/* TDMA frame-window protection: never fight active 120Hz render frames. */
++	if (chaos_soc_tdma_yield(CHAOS_TDMA_KSWAPD)) {
++		atomic64_inc(&mk_stat_tdma_yields);
++		return;
++	}
++
++	/* Fast page-cache residency check before allocating async work item. */
++	{
++		pgoff_t dst_pgoff = (pgoff_t)dst_cl << MK_CONTPTE_ORDER;
++		struct folio *f = filemap_get_folio(mapping, dst_pgoff);
++		struct mk_ra_job *job;
++
++		if (!IS_ERR(f)) {
++			folio_put(f);
++			atomic64_inc(&mk_stat_cached);
++			return;
++		}
++		if (atomic_inc_return(&mk_inflight) > MK_MAX_INFLIGHT) {
++			atomic_dec(&mk_inflight);
++			atomic64_inc(&mk_stat_dropped_busy);
++			return;
++		}
++		job = kmalloc(sizeof(*job), GFP_NOWAIT | __GFP_NOWARN);
++		if (!job) {
++			atomic_dec(&mk_inflight);
++			return;
++		}
++		INIT_WORK(&job->work, mk_ra_work_fn);
++		job->file = get_file(file);
++		job->dst_pgoff = dst_pgoff;
++		job->dst_cluster = dst_cl;
++		queue_work(mk_wq, &job->work);
++	}
++}
++
++static int mk_proc_show(struct seq_file *m, void *v)
++{
++	u64 issued = (u64)atomic64_read(&mk_stat_issued);
++	u64 useful = (u64)atomic64_read(&mk_stat_useful);
++	u64 pct = issued ? div64_u64(useful * 100ULL, issued) : 0;
++
++	seq_printf(m,
++		   "enabled %u\n"
++		   "min_hits %u\n"
++		   "min_conf_pct %u\n"
++		   "eff_conf_pct %u\n"
++		   "faults_seen %llu\n"
++		   "nonseq_jumps %llu\n"
++		   "pred_2nd %llu\n"
++		   "pred_1st %llu\n"
++		   "issued_64k %llu\n"
++		   "already_cached %llu\n"
++		   "useful_hits %llu\n"
++		   "hit_rate_pct %llu\n"
++		   "tdma_yields %llu\n"
++		   "dropped_busy %llu\n"
++		   "inflight %d\n",
++		   static_key_enabled(&markov_prefault_key) ? 1U : 0U,
++		   READ_ONCE(mk_min_hits),
++		   READ_ONCE(mk_min_conf_pct),
++		   mk_effective_conf_pct(),
++		   (u64)atomic64_read(&mk_stat_faults),
++		   (u64)atomic64_read(&mk_stat_nonseq),
++		   (u64)atomic64_read(&mk_stat_pred_2nd),
++		   (u64)atomic64_read(&mk_stat_pred_1st),
++		   issued,
++		   (u64)atomic64_read(&mk_stat_cached),
++		   useful,
++		   pct,
++		   (u64)atomic64_read(&mk_stat_tdma_yields),
++		   (u64)atomic64_read(&mk_stat_dropped_busy),
++		   atomic_read(&mk_inflight));
++	return 0;
++}
++
++static int mk_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mk_proc_show, NULL);
++}
++
++static ssize_t mk_proc_write(struct file *file, const char __user *ubuf,
++			     size_t count, loff_t *ppos)
++{
++	char buf[64];
++	unsigned int val;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	if (!strncmp(buf, "enable ", 7) && !kstrtouint(buf + 7, 0, &val)) {
++		if (val)
++			static_branch_enable(&markov_prefault_key);
++		else
++			static_branch_disable(&markov_prefault_key);
++	} else if (!strncmp(buf, "min_conf ", 9) && !kstrtouint(buf + 9, 0, &val)) {
++		WRITE_ONCE(mk_min_conf_pct, clamp_t(unsigned int, val, 30U, 95U));
++	} else if (!strncmp(buf, "min_hits ", 9) && !kstrtouint(buf + 9, 0, &val)) {
++		WRITE_ONCE(mk_min_hits, clamp_t(unsigned int, val, 2U, 32U));
++	} else {
++		return -EINVAL;
++	}
++	return count;
++}
++
++static const struct proc_ops mk_proc_ops = {
++	.proc_open    = mk_proc_open,
++	.proc_read    = seq_read,
++	.proc_write   = mk_proc_write,
++	.proc_lseek   = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init markov_prefault_init(void)
++{
++	u32 i;
++
++	mk_shards = kvcalloc(MK_SHARDS, sizeof(*mk_shards), GFP_KERNEL);
++	if (!mk_shards)
++		return -ENOMEM;
++	for (i = 0; i < MK_SHARDS; i++)
++		spin_lock_init(&mk_shards[i].lock);
++
++	mk_wq = alloc_workqueue("markov_ra", WQ_UNBOUND | WQ_CPU_INTENSIVE, 2);
++	if (!mk_wq) {
++		kvfree(mk_shards);
++		mk_shards = NULL;
++		return -ENOMEM;
++	}
++	proc_create("markov_prefault", 0600, NULL, &mk_proc_ops);
++	pr_info("markov_prefault: initialized (%u shards x %u nodes, 64KB CONTPTE async RA)\n",
++		MK_SHARDS, MK_SETS_PER_SHARD * MK_WAYS);
++	return 0;
++}
++late_initcall(markov_prefault_init);
+diff --git a/mm/Kconfig b/mm/Kconfig
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1506,6 +1506,15 @@
+ 
+ 	  If unsure, say N.
+ 
++config MARKOV_PREFAULT
++	bool "Real-time Markov page-transition 64KB CONTPTE speculative prefetch"
++	depends on MMU && 64BIT
++	default y
++	help
++	  Maintains a bounded 256 KiB 32-way sharded 1st/2nd-order Markov graph
++	  of non-sequential 64KB ContPTE file faults and dispatches TDMA-gated
++	  async order-4 page_cache_ra_order() prefetches on non-critical cores.
++
+ config CACHE_EXT
+ 	bool "eBPF programmable page cache extension (cache_ext)"
+ 	depends on BPF_SYSCALL && BPF_JIT && LRU_GEN
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -137,6 +137,7 @@
+ obj-$(CONFIG_USERFAULTFD) += userfaultfd.o
+ obj-$(CONFIG_PTSHARE) += ptshare.o
+ obj-$(CONFIG_CACHE_EXT) += cache_ext.o
++obj-$(CONFIG_MARKOV_PREFAULT) += markov_prefault.o
+ obj-$(CONFIG_IDLE_PAGE_TRACKING) += page_idle.o
+ obj-$(CONFIG_DEBUG_PAGEALLOC) += debug_page_alloc.o
+ obj-$(CONFIG_DEBUG_PAGE_REF) += debug_page_ref.o
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -27,6 +27,7 @@
+ #include <linux/pagemap.h>
+ #include <linux/file.h>
+ #include <linux/coldstart_prefetch.h>
++#include <linux/markov_prefault.h>
+ #include <linux/cache_ext.h>
+ #include <linux/uio.h>
+ #include <linux/error-injection.h>
+@@ -3604,6 +3605,7 @@
+ 	 */
+ 	folio = filemap_get_folio(mapping, index);
+ 	if (likely(!IS_ERR(folio))) {
++		markov_on_file_fault(file, index, false);
+ 		/*
+ 		 * We found the page, so try async readahead before waiting for
+ 		 * the lock.
+@@ -3624,6 +3626,7 @@
+ 		count_memcg_event_mm(vmf->vma->vm_mm, PGMAJFAULT);
+ 		ret = VM_FAULT_MAJOR;
+ 		coldstart_record_major_fault(file, index);
++		markov_on_file_fault(file, index, true);
+ 		fpin = do_sync_mmap_readahead(vmf);
+ retry_find:
+ 		/*

@@ -20,6 +20,20 @@ pub const CHAOS_PIN_CFG: &str = "/sys/fs/bpf/chaos/cfg";
 pub const CHAOS_PIN_GPU: &str = "/sys/fs/bpf/chaos/gpu";
 pub const CHAOS_PIN_PMU: &str = "/sys/fs/bpf/chaos/pmu";
 pub const CHAOS_PIN_BINDER: &str = "/sys/fs/bpf/chaos/binder";
+pub const CHAOS_PIN_VSYNC: &str = "/sys/fs/bpf/chaos/vsync";
+pub const CHAOS_PIN_LOCK: &str = "/sys/fs/bpf/chaos/lock";
+pub const CHAOS_PIN_MPC_LUT: &str = "/sys/fs/bpf/chaos/mpc_lut";
+pub const CHAOS_PIN_CPU_SNAP: &str = "/sys/fs/bpf/chaos/cpu_snap";
+
+pub const CHAOS_MPC_F_ACTIVE: u32 = 1 << 0;
+pub const CHAOS_MPC_F_THERM_GUARD: u32 = 1 << 1;
+pub const CHAOS_MPC_F_LAT_BOOST: u32 = 1 << 2;
+pub const CHAOS_MPC_F_RLS_LIVE: u32 = 1 << 3;
+
+pub const CHAOS_MCLASS_BALANCED: usize = 0;
+pub const CHAOS_MCLASS_COMPUTE: usize = 1;
+pub const CHAOS_MCLASS_MEMWALL: usize = 2;
+pub const CHAOS_MCLASS_GPU: usize = 3;
 
 pub const ALL_PIN_FILES: &[&str] = &[
     CHAOS_PIN_LINK,
@@ -42,6 +56,14 @@ pub const ALL_PIN_FILES: &[&str] = &[
     "/sys/fs/bpf/chaos/tp_b_sel",
     "/sys/fs/bpf/chaos/tp_b_recv",
     "/sys/fs/bpf/chaos/tp_b_wait",
+    CHAOS_PIN_VSYNC,
+    "/sys/fs/bpf/chaos/tp_drm_vblank",
+    CHAOS_PIN_LOCK,
+    "/sys/fs/bpf/chaos/tp_lock_beg",
+    "/sys/fs/bpf/chaos/tp_lock_end",
+    "/sys/fs/bpf/chaos/tp_sys_futex",
+    CHAOS_PIN_MPC_LUT,
+    CHAOS_PIN_CPU_SNAP,
     "/sys/fs/bpf/chaos/timer",
 ];
 
@@ -51,11 +73,12 @@ pub const PROFILE_POWERSAVE: u32 = 2;
 pub const PROFILE_CUSTOM: u32 = 3;
 pub const PROFILE_AUTO: u32 = 4;
 
-pub const STAT_NR: usize = 49;
+pub const STAT_NR: usize = 54;
 pub const STAT_TIER0: usize = 2;
 pub const STAT_TIER1: usize = 3;
 pub const STAT_TIER2: usize = 4;
 pub const STAT_TIER3: usize = 5;
+pub const STAT_C1_PROMOTE: usize = 19;
 pub const STAT_DVFS_SET: usize = 23;
 pub const STAT_DVFS_SKIP: usize = 24;
 pub const STAT_DVFS_RATELIMIT: usize = 25;
@@ -65,6 +88,9 @@ pub const STAT_LAT_LT500: usize = 31;
 pub const STAT_LAT_LT2M: usize = 32;
 pub const STAT_LAT_LT8M: usize = 33;
 pub const STAT_LAT_GE8M: usize = 34;
+pub const STAT_PMU_MEMWALL_SAVE: usize = 44;
+pub const STAT_MPC_LUT_HIT: usize = 52;
+pub const STAT_MPC_FALLBACK: usize = 53;
 
 pub const STAT_NAMES: [&str; STAT_NR] = [
     "local_fast",
@@ -116,6 +142,11 @@ pub const STAT_NAMES: [&str; STAT_NR] = [
     "binder_sync_boost",
     "binder_chain_hop",
     "binder_async_deprio",
+    "vsync_rescue",
+    "lock_owner_boost",
+    "lock_futex_handoff",
+    "mpc_lut_hit",
+    "mpc_fallback",
 ];
 
 #[repr(C)]
@@ -146,6 +177,30 @@ pub struct ChaosCfg {
     pub gpu_synergy: u32,
     pub pmu_synergy: u32,
     pub binder_synergy: u32,
+    pub vsync_synergy: u32,
+    pub lock_synergy: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ChaosLockState {
+    pub kernel_boosts: u64,
+    pub futex_boosts: u64,
+    pub futex_handoffs: u64,
+    pub lock_clears: u64,
+    pub owner_eval_hits: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ChaosVsyncState {
+    pub last_vsync_ns: u64,
+    pub pulses: u64,
+    pub rescues: u64,
+    pub period_ns: u32,
+    pub hz: u32,
+    pub crtc: u32,
+    pub urgent_hits: u32,
 }
 
 #[repr(C)]
@@ -187,6 +242,44 @@ pub struct ChaosGpuState {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ChaosMpcLut {
+    pub lease_expire_ns: u64,
+    pub seq: u32,
+    pub flags: u32,
+    pub c1_promo_util: [[u16; 4]; 4],
+    pub headroom_pct: [u16; 4],
+    pub c0_perf_cap: [u16; 4],
+    pub c1_demote_offset: u16,
+    pub c0_t0_floor: u16,
+    pub c1_min_perf: u16,
+    pub c1_perf_cap: u16,
+    pub pack_util_thresh: u16,
+    pub dvfs_deadband: u16,
+    pub soc_ddr_floor_pct: u16,
+    pub regime_id: u16,
+    pub pred_power_mw: u32,
+    pub meas_power_mw: u32,
+    pub dual_lat_x1000: u32,
+    pub dual_therm_x1000: u32,
+    pub reserved: [u64; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ChaosCpuSnap {
+    pub update_ns: u64,
+    pub util_ewma: u32,
+    pub last_perf: u32,
+    pub ipc_x100: u16,
+    pub mem_stall_pct: u8,
+    pub active_tier: u8,
+    pub is_busy: u8,
+    pub pad: [u8; 3],
+    pub busy_total_ns: u64,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ChaosStats {
     pub cnt: [u64; STAT_NR],
@@ -213,11 +306,15 @@ pub struct ChaosTopo {
     pub c1_rep_cpu: u32,
 }
 
-const _: () = assert!(size_of::<ChaosCfg>() == 100);
+const _: () = assert!(size_of::<ChaosCfg>() == 108);
 const _: () = assert!(size_of::<ChaosPmuState>() == 40);
 const _: () = assert!(size_of::<ChaosBinderState>() == 40);
+const _: () = assert!(size_of::<ChaosVsyncState>() == 40);
+const _: () = assert!(size_of::<ChaosLockState>() == 40);
+const _: () = assert!(size_of::<ChaosMpcLut>() == 128);
+const _: () = assert!(size_of::<ChaosCpuSnap>() == 32);
 const _: () = assert!(size_of::<ChaosGpuState>() == 64);
-const _: () = assert!(size_of::<ChaosStats>() == 392);
+const _: () = assert!(size_of::<ChaosStats>() == 432);
 const _: () = assert!(size_of::<ChaosTopo>() == 40);
 
 pub const PRESET_AUTO: ChaosCfg = ChaosCfg {
@@ -246,6 +343,8 @@ pub const PRESET_AUTO: ChaosCfg = ChaosCfg {
     gpu_synergy: 1,
     pmu_synergy: 1,
     binder_synergy: 1,
+    vsync_synergy: 1,
+    lock_synergy: 1,
 };
 
 pub const PRESET_BALANCED: ChaosCfg = ChaosCfg {
@@ -274,6 +373,8 @@ pub const PRESET_BALANCED: ChaosCfg = ChaosCfg {
     gpu_synergy: 1,
     pmu_synergy: 1,
     binder_synergy: 1,
+    vsync_synergy: 1,
+    lock_synergy: 1,
 };
 
 pub const PRESET_PERFORMANCE: ChaosCfg = ChaosCfg {
@@ -302,6 +403,8 @@ pub const PRESET_PERFORMANCE: ChaosCfg = ChaosCfg {
     gpu_synergy: 1,
     pmu_synergy: 1,
     binder_synergy: 1,
+    vsync_synergy: 1,
+    lock_synergy: 1,
 };
 
 pub const PRESET_POWERSAVE: ChaosCfg = ChaosCfg {
@@ -330,6 +433,8 @@ pub const PRESET_POWERSAVE: ChaosCfg = ChaosCfg {
     gpu_synergy: 1,
     pmu_synergy: 1,
     binder_synergy: 1,
+    vsync_synergy: 1,
+    lock_synergy: 1,
 };
 
 pub struct TuneField {
@@ -377,6 +482,8 @@ pub const TUNE_TABLE: &[TuneField] = &[
     tune_field!(gpu_synergy, 0, 1),
     tune_field!(pmu_synergy, 0, 1),
     tune_field!(binder_synergy, 0, 1),
+    tune_field!(vsync_synergy, 0, 1),
+    tune_field!(lock_synergy, 0, 1),
 ];
 
 pub fn profile_name(id: u32) -> &'static str {
@@ -467,11 +574,15 @@ extern "C" {
     pub fn chaos_ffi_attach_binder(skel: *mut c_void, links: *mut *mut c_void, pin: bool) -> i32;
     pub fn chaos_ffi_update_pmu_cpu(skel: *mut c_void, cpu: u32, fd_c: i32, fd_i: i32, fd_s: i32) -> i32;
     pub fn chaos_ffi_attach_pmu(skel: *mut c_void, pin: bool) -> *mut c_void;
+    pub fn chaos_ffi_attach_vsync(skel: *mut c_void, pin: bool) -> *mut c_void;
+    pub fn chaos_ffi_attach_lock(skel: *mut c_void, links: *mut *mut c_void, pin: bool) -> i32;
     pub fn chaos_ffi_read_states(
         skel: *mut c_void,
         gs: *mut ChaosGpuState,
         ps: *mut ChaosPmuState,
         bs: *mut ChaosBinderState,
+        vs: *mut ChaosVsyncState,
+        ls: *mut ChaosLockState,
     );
     pub fn chaos_ffi_obj_get(path: *const u8) -> i32;
     pub fn chaos_ffi_map_lookup(fd: i32, key: *const c_void, val: *mut c_void) -> i32;
@@ -502,7 +613,11 @@ pub unsafe fn chaos_ffi_update_pmu_cpu(_: *mut c_void, _: u32, _: i32, _: i32, _
 #[cfg(test)]
 pub unsafe fn chaos_ffi_attach_pmu(_: *mut c_void, _: bool) -> *mut c_void { std::ptr::null_mut() }
 #[cfg(test)]
-pub unsafe fn chaos_ffi_read_states(_: *mut c_void, _: *mut ChaosGpuState, _: *mut ChaosPmuState, _: *mut ChaosBinderState) {}
+pub unsafe fn chaos_ffi_attach_vsync(_: *mut c_void, _: bool) -> *mut c_void { std::ptr::null_mut() }
+#[cfg(test)]
+pub unsafe fn chaos_ffi_attach_lock(_: *mut c_void, _: *mut *mut c_void, _: bool) -> i32 { 0 }
+#[cfg(test)]
+pub unsafe fn chaos_ffi_read_states(_: *mut c_void, _: *mut ChaosGpuState, _: *mut ChaosPmuState, _: *mut ChaosBinderState, _: *mut ChaosVsyncState, _: *mut ChaosLockState) {}
 #[cfg(test)]
 pub unsafe fn chaos_ffi_obj_get(_: *const u8) -> i32 { -1 }
 #[cfg(test)]
