@@ -1,0 +1,59 @@
+name: Build FinaSU LKM for this kernel
+
+# Builds FinaSU's kernelsu.ko against this fork's kernel tree
+# (6.18.x-oneplus13-4k-aosp17, CONFIG_MODVERSIONS=n) so the LKM matches the
+# device kernel's vermagic and symbols. The manager cert of the FinaSU v2.2.0
+# release APK is embedded, so the v2.2.0 manager can grant root.
+# Prerequisite: a prepared kernel workspace on the self-hosted runner from a
+# previous mode=full build (src/common, out/gki).
+# Install: FinaSU manager v2.2.0 -> "Use local LKM file" -> pick the .ko.
+on:
+  workflow_dispatch:
+    inputs:
+      finasu_ref:
+        description: FinaSU ref (tag or commit) to build the LKM from
+        required: true
+        default: 'v2.2.0'
+        type: string
+
+concurrency:
+  group: kbuild-finasu
+  cancel-in-progress: false
+
+jobs:
+  build-finasu:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 60
+    env:
+      JOBS: '6'
+      K618_CACHE: ${{ github.workspace }}/../k618-cache
+      CCACHE_DIR: ${{ github.workspace }}/../k618-cache/ccache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Runner dependencies (LLVM 22 / pahole / bindgen / Rust)
+        run: bash opt/setup_runner.sh
+
+      - name: Checkout FinaSU
+        uses: actions/checkout@v5
+        with:
+          repository: LyraVoid/FinaSU
+          ref: ${{ inputs.finasu_ref }}
+          path: src/FinaSU
+          fetch-depth: 0
+
+      - name: Build FinaSU LKM
+        run: bash opt/build_finasu_lkm.sh src/FinaSU
+
+      - name: Upload FinaSU LKM
+        uses: actions/upload-artifact@v4
+        with:
+          name: finasu-lkm
+          if-no-files-found: error
+          path: |
+            out/finasu-lkm/android17-6.18_kernelsu.ko
+            out/finasu-lkm/android17-6.18.revision
+            out/finasu-lkm/build.log
+            out/finasu-lkm/modpost.log
