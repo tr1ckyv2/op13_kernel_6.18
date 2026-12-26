@@ -11,7 +11,7 @@ On SUN/SUNP, reduce the weight of the other cluster's load below the regular
 pipeline sync thresholds. Keep the separate 60 fps table and high-load weights.
 
 Shorten Smart Frequency release times on SUN/SUNP. The daily_cpu module
-parameter controls a separate governor ceiling of 2400000/3513600 kHz.
+parameter controls a separate governor ceiling of 1996800/3513600 kHz.
 Allow normal WALT decisions for up to 500 ms of a launch scene and while
 OnePlus game-group threads are running. Keep lower caps and driver QoS.
 
@@ -140,8 +140,10 @@ diff --git a/smart_freq.c b/smart_freq.c
 +
  			if (cluster->id == 0) {
  				/* Legacy */
- 				cluster->smart_freq_info->legacy_reason_config[0].freq_allowed =
- 					2400000;
+-				cluster->smart_freq_info->legacy_reason_config[0].freq_allowed =
+-					2400000;
++				cluster->smart_freq_info->legacy_reason_config[0].freq_allowed =
++					1996800;
 -				cluster->smart_freq_info->legacy_reason_config[2].hyst_ns =
 -					1000000000;
 -				cluster->smart_freq_info->legacy_reason_config[3].hyst_ns =
@@ -216,7 +218,7 @@ diff --git a/walt.c b/walt.c
 +
 +	switch (id) {
 +	case 0:
-+		return 2400000;
++		return 1996800;
 +	case 1:
 +		return 3513600;
 +	default:
