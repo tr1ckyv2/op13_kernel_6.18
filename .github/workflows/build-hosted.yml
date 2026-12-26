@@ -1,0 +1,700 @@
+# OnePlus 13 · Linux 6.18 · GitHub 托管 runner 编译（手动触发；ubuntu-24.04）
+# build-local.yml 的副本，只把 runner 换成 GitHub 自己的机器；原有自托管 workflow 不改动。
+# 以上游 palazik/op13_kernel_6.18 为基础：性能层 perf/（OP13_PERF=1）、zstd 驱动层、op13 驱动修复都来自上游。
+# fork 专属部分（KazeSU LKM：KPM + stealth + KPROBES_HIDE、模块裁剪、kernel_suffix、构建提速、修复落地检查；不含 NoMount 与 SUSFS）由 opt/apply.sh
+# 在构建期注入，上游 scripts/ tools/ 在 if: always() 步骤还原；96 MiB AVB 直刷镜像由 opt/pack_avb.sh 产出。
+name: OnePlus 13 6.18 托管编译
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'auto: on the first run (no full cache), run full to cache everything, then switch to gki_only (~3 min); full: full build + package; gki_only: rebuild GKI only + package; repack_only: repack only (~1 min)'
+        type: choice
+        options:
+          - auto
+          - full
+          - gki_only
+          - repack_only
+        default: auto
+      daily_mode:
+        description: 'Daily mode: remove op13_hold_reboot=1, op13_deadline=60 and the catch-all panic=0 at build time'
+        type: boolean
+        default: true
+      clean_build:
+        description: 'Clean rebuild: remove out/, dist/ and vendor-prep-cache (ccache is kept) and reset src/common'
+        type: boolean
+        default: false
+      kernel_suffix:
+        description: 'Kernel suffix (default oneplus13-4k-aosp17; also used in the Artifact name and uname -r LOCALVERSION; changing it requires mode=full)'
+        type: string
+        default: 'oneplus13-4k-aosp17'
+      pins:
+        description: 'External sources: follow = track the latest commits from opt/pins.conf (KazeSU, ACK LTS, reference port, etc.); upstream = use the pinned commits in upstream scripts/fetch.sh'
+        type: choice
+        options:
+          - follow
+          - upstream
+        default: follow
+      memcomp:
+        description: 'Experimental: memcomp replaces zram (anonymous/shmem pages are compressed in memory, no swap, lz4; removes 4 modules such as OnePlus hybridswap). Switching requires mode=full'
+        type: boolean
+        default: true
+      upload_image:
+        description: 'Also upload the 96 MiB direct-flash image to GitHub artifacts; when unchecked, the image stays only in the runner k618-cache/out-runs/ directory'
+        type: boolean
+        default: true
+      pgo:
+        description: 'Instrumented PGO (opt/pgo.py): off = none; gen = standard CONFIG_PGO_CLANG collection to /proc/pgo_profraw; csgen = Full LTO CS-PGO collection using the pgo_profile .profdata as base profile; use = use the pgo_profile .profdata (-fprofile-use)'
+        type: choice
+        options:
+          - 'off'
+          - gen
+          - csgen
+          - use
+        default: 'off'
+      pgo_profile:
+        description: 'Merged profile read by use/csgen mode (output of llvm-profdata merge); leave empty to use k618-cache/pgo/vmlinux.profdata'
+        type: string
+        default: ''
+      lto:
+        description: 'LTO mode: thin = ThinLTO (default); full = Full LTO; none = disable LTO'
+        type: choice
+        options:
+          - thin
+          - full
+          - none
+        default: full
+
+concurrency:
+  group: kbuild-618-hosted
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      # 持久缓存都在 runner 工作区旁边（git checkout 之外，clean 不会碰到）
+      K618_CACHE: ${{ github.workspace }}/../k618-cache
+      CCACHE_DIR: ${{ github.workspace }}/../k618-cache/ccache
+      CCACHE_MAXSIZE: 48G
+      CCACHE_COMPRESS: 'true'
+      JOBS: '6'
+      LC_ALL: C.UTF-8
+      DAILY_MODE: ${{ inputs.daily_mode }}
+      # 上游开关：性能层常开；daily_mode=false 等于上游的 bring-up logger（挂起重启、开机期限、panic=0）
+      OP13_PERF: '1'
+      OP13_LOGGER: ${{ inputs.daily_mode && '0' || '1' }}
+      # ThinLTO 后端并发上限（opt/thinlto.py；上游已去掉 ThinLTO，本 fork 保留），与 -j6 对齐
+      OP13_LTO_JOBS: '6'
+      KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
+      # memcomp（opt/memcomp）：opt/apply.sh 打补丁、并入 opt/memcomp/gki.conf 与 opt/memcomp/mods-drop.txt
+      OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
+      # 插桩 PGO（opt/pgo.py，tools/config_gki.sh 注入开关）：gen 收集、use 反馈
+      OP13_PGO: ${{ inputs.pgo }}
+      OP13_PGO_PROFILE: ${{ inputs.pgo_profile }}
+      # LTO 模式（thin / full / none）：由 opt/apply_inject.py 注入 lto-gki.conf 并门控 opt/thinlto.py
+      OP13_LTO: ${{ inputs.lto }}
+    steps:
+      # clean: false —— 保留热工作区里的 src/、ref_8550/ 与 out/（缓存也在仓库外的 K618_CACHE）
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/share/swift /usr/local/.ghcup
+          sudo docker image prune -af > /dev/null || true
+          df -h /
+
+      - name: Swap
+        run: |
+          sudo swapoff -a || true
+          avail=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
+          size=$(( avail - 8 < 32 ? avail - 8 : 32 ))
+          [ "$size" -ge 16 ] || { echo "::error::only ${avail}G free on /mnt, no room for 16G of swap"; exit 1; }
+          sudo fallocate -l "${size}G" /mnt/op13.swap && sudo chmod 600 /mnt/op13.swap
+          sudo mkswap -q /mnt/op13.swap && sudo swapon /mnt/op13.swap
+          free -h; df -h /mnt
+
+
+      - name: Mod seçimi (auto → ilk full, sonra gki_only)
+        id: mode
+        run: |
+          set -euo pipefail
+          m=${{ inputs.mode }}
+          if [ "$m" = auto ]; then
+            if [ "${{ inputs.clean_build }}" = true ]; then
+              m=full
+            elif [ -d src/common/.git ] && [ -d out/vendormods ] && [ -f out/gki/.config ]               && [ -f out/full-abi.stamp ] && [ -f out/gki/arch/arm64/boot/Image ]               && [ -f src/KazeSU/kernel/Kbuild ]; then
+              m=gki_only
+            else
+              m=full
+            fi
+          fi
+          echo "mode=$m" >> "$GITHUB_OUTPUT"
+          echo "mode: ${{ inputs.mode }} -> $m"
+
+      - name: Runner 依赖自检与首次安装（LLVM 22 / pahole 1.30 / bindgen 0.72.1 / Rust 1.91.1）
+        run: bash opt/setup_runner.sh
+
+      - name: 热源码种子复用与环境预检
+        env:
+          RAW_KERNEL_SUFFIX: ${{ inputs.kernel_suffix }}
+        run: |
+          set -euo pipefail
+          if [ -n "${RAW_KERNEL_SUFFIX:-}" ] && ! printf '%s' "$RAW_KERNEL_SUFFIX" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
+            echo "::error::非法 kernel_suffix: $RAW_KERNEL_SUFFIX（需匹配 ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$）"
+            exit 1
+          fi
+          echo "kernel_suffix=${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
+          # 上游 scripts/ tools/ 一律先还原（上一次 opt/apply.sh 的注入不得残留）；旧 NoMount 源码不再需要
+          git checkout -- scripts/ tools/ 2>/dev/null || true
+          rm -rf src/nomount
+
+          mkdir -p "$K618_CACHE" "$CCACHE_DIR" "$K618_CACHE/out-latest" "$K618_CACHE/out-runs"
+          echo "cache: $K618_CACHE (ccache: $CCACHE_DIR)"
+          if [ -z "${OP13_PGO_PROFILE:-}" ]; then
+            echo "OP13_PGO_PROFILE=$K618_CACHE/pgo/vmlinux.profdata" >> "$GITHUB_ENV"
+          fi
+
+          if [ "${{ inputs.clean_build }}" = "true" ]; then
+            echo "clean_build=true：清理 out/、dist/ 与 vendor-prep-cache 并重置 src/common（ccache 保留）"
+            rm -rf out dist "$K618_CACHE/vendor-prep-cache"
+            echo "clean_build=true：已清理 out/、dist/ 与 vendor-prep-cache（下次 full 重新生成）"
+            git -C src/soc clean -fdq 2>/dev/null || true
+            [ -d src/common/.git ] && { git -C src/common checkout -- .; git -C src/common clean -fdq; } || true
+            [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c kernel/core/init.c 2>/dev/null || true
+          fi
+
+          echo "=== 工具链 ==="
+          CLANG=${LLVM_BIN:-/usr/lib/llvm-22/bin}/clang
+          LLD=${LLVM_BIN:-/usr/lib/llvm-22/bin}/ld.lld
+          "$CLANG" --version | head -n 1
+          "$LLD" --version
+          pahole --version
+          rustc --version
+          rustc -vV | grep -E '^(release|LLVM version):'
+          bindgen --version
+          echo "=== 并发 ==="
+          echo "JOBS=$JOBS OP13_LTO_JOBS=$OP13_LTO_JOBS"
+          echo "=== 磁盘 ==="
+          df -h "$K618_CACHE" "$PWD"
+
+      # gki_only（~3 分钟通道）：不拉源码，只做 5 行快速预检，确认热工作区可复用
+      - name: gki_only 快速预检（复用热工作区）
+        if: steps.mode.outputs.mode == 'gki_only'
+        run: |
+          set -euo pipefail
+          [ -d src/common/.git ] || { echo "::error::gki_only 需要先跑一次 full：缺少 src/common/.git"; exit 1; }
+          # 模块只复用本机上一次 full 全绿留下的 out/（out/full-abi.stamp 为证），不从旧快照恢复
+          [ -d out/vendormods ] || { echo "::error::gki_only 需要先跑一次 full：缺少 out/vendormods"; exit 1; }
+          [ -f src/KazeSU/kernel/Kbuild ] \
+            || { echo "::error::gki_only 需要先跑一次 full：缺少 src/KazeSU（scripts/fetch.sh → opt/apply_inject.py）"; exit 1; }
+          echo "gki_only 预检通过：src/common、out/vendormods、src/KazeSU 均在位"
+
+      # repack_only / gki_only 复用上次 full 留下的内核与模块，只重新打包。memcomp 一次换两样：
+      # 内核（opt/memcomp 补丁 + gki.conf）和模块集（opt/memcomp/mods-drop.txt）。输入与已有内核不一致时，
+      # 内核没有 memcomp 而 zram 模块却被剔除（或反过来），镜像能开机却没有交换后端，构建却全绿。
+      # 已有内核的配置就是 out/gki/.config（gki_only 此时还没重编）
+      - name: memcomp 输入与已有内核一致性预检
+        if: steps.mode.outputs.mode == 'repack_only' || steps.mode.outputs.mode == 'gki_only'
+        run: |
+          set -euo pipefail
+          [ -f out/gki/.config ] || { echo "::error::${{ steps.mode.outputs.mode }} 需要先跑一次 full：缺少 out/gki/.config"; exit 1; }
+          HAVE=off
+          if grep -q '^CONFIG_MEMCOMP=y' out/gki/.config; then HAVE=on; fi
+          WANT=${{ inputs.memcomp && 'on' || 'off' }}
+          [ "$HAVE" = "$WANT" ] \
+            || { echo "::error::${{ steps.mode.outputs.mode }} 不能切换 memcomp：已有内核 memcomp=$HAVE，本次输入 memcomp=$WANT；切换须跑 mode=full"; exit 1; }
+          echo "memcomp 预检通过：已有内核与本次输入一致（memcomp=$HAVE）"
+      - name: 拉取锁死源码 + Rust 门禁
+        if: steps.mode.outputs.mode == 'full'
+        run: |
+          set -euo pipefail
+          # 外部源码跟随（opt/pins.conf）：构建期改写 scripts/fetch.sh 的锁定值，下面的对齐、check_pins、fetch 都按它走
+          # opt/apply_inject.py --fetch-only 先注入 fetch.sh：KernelSU 拉取块替换为 KazeSU（src/KazeSU）、移除 NoMount 块、加 fgetpriority，供 pins.py 解析
+          python3 -I opt/apply_inject.py --fetch-only .
+          python3 -I opt/pins.py --mode "${{ inputs.pins }}" .
+          # 跨分支/跨版本对齐：把 src/common 精确对到 scripts/fetch.sh 锁定的 SHA（内核版本随 fetch.sh 的锁定值变化）
+          WANT_COMMON=$(sed -nE 's@.*"src/common\|[^|]+\|([0-9a-f]{40})".*@\1@p' scripts/fetch.sh | head -n 1)
+          if [ -z "$WANT_COMMON" ]; then
+            echo "::error::无法从 scripts/fetch.sh 解析 src/common 目标 SHA"
+            exit 1
+          fi
+          CUR_COMMON=$(git -C src/common rev-parse HEAD 2>/dev/null || true)
+          echo "src/common: current=${CUR_COMMON:-<none>} want=$WANT_COMMON"
+          if [ -d src/common/.git ] && [ "$CUR_COMMON" != "$WANT_COMMON" ]; then
+            echo "src/common 版本更新（${CUR_COMMON:0:12} -> ${WANT_COMMON:0:12}），原地增量拉取并清理 out/、dist/ 与 src/soc 产物"
+            git -C src/common checkout -- .
+            git -C src/common clean -fdq
+            if git -C src/common cat-file -e "$WANT_COMMON^{commit}" 2>/dev/null; then
+              git -C src/common -c advice.detachedHead=false checkout -q "$WANT_COMMON"
+            else
+              if [ -n "$CUR_COMMON" ]; then
+                git -C src/common fetch -q --depth 1 --no-tags --negotiation-tip=HEAD origin "$WANT_COMMON" \
+                  || git -C src/common fetch -q --depth 1 --no-tags origin "$WANT_COMMON"
+              else
+                git -C src/common fetch -q --depth 1 --no-tags origin "$WANT_COMMON"
+              fi
+              git -C src/common -c advice.detachedHead=false checkout -q FETCH_HEAD
+            fi
+            [ "$(git -C src/common rev-parse HEAD)" = "$WANT_COMMON" ] \
+              || { echo "::error::src/common 检出不匹配：$(git -C src/common rev-parse HEAD) != $WANT_COMMON"; exit 1; }
+            rm -rf out dist
+            git -C src/soc clean -fdq 2>/dev/null || true
+          fi
+          # 已有源码目录与 fetch.sh 锁定版本不符时删掉重拉（fetch.sh 只看目录在不在，不核对版本）
+          bash opt/check_pins.sh
+          [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c kernel/core/init.c 2>/dev/null || true
+          bash scripts/fetch.sh
+
+          PATH="${LLVM_BIN:-/usr/lib/llvm-22/bin}:$PATH" LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib/llvm-22/lib}" \
+            make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$JOBS" rustavailable
+
+      # KazeSU：源码是 KazeSU/KazeSU（src/KazeSU；pins=follow 跟 main 最新，见 opt/pins.conf）；
+      # opt/build_kazesu_lkm.sh 在 GKI 编译后把 kernelsu.ko 编成可加载模块（KPM + stealth + KPROBES_HIDE）
+      - name: KazeSU 版本记录
+        if: steps.mode.outputs.mode == 'full' || steps.mode.outputs.mode == 'gki_only'
+        run: |
+          set -euo pipefail
+          [ "$(git -C src/KazeSU remote get-url origin)" = "https://github.com/KazeSU/KazeSU.git" ] \
+            || { echo "::error::src/KazeSU origin 不是 KazeSU/KazeSU"; exit 1; }
+          [ "$(git -C src/KazeSU rev-parse --is-shallow-repository)" != true ] \
+            || { echo "::error::src/KazeSU 是浅克隆，Kbuild 会算错版本号；请跑 mode=full 重新拉取"; exit 1; }
+          KAZE_COMMIT=$(git -C src/KazeSU rev-parse --short HEAD)
+          KAZE_TAG=$(git -C src/KazeSU describe --tags --abbrev=0 2>/dev/null || echo '(none)')
+          KAZE_COMMITS=$(git -C src/KazeSU rev-list --count HEAD)
+          echo "KazeSU: KazeSU/KazeSU $KAZE_COMMIT（tag $KAZE_TAG，commits=$KAZE_COMMITS）"
+          {
+            echo '### KazeSU'
+            echo "- KazeSU/KazeSU $KAZE_COMMIT（tag $KAZE_TAG，commits=$KAZE_COMMITS），LKM（KPM + stealth + KPROBES_HIDE，opt/build_kazesu_lkm.sh）"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: src/common 纯净工作树（mode=full||gki_only）
+        if: steps.mode.outputs.mode == 'full' || steps.mode.outputs.mode == 'gki_only'
+        run: |
+          set -euo pipefail
+          if [ -d src/common/.git ]; then
+            git -C src/common checkout -- .
+            git -C src/common clean -fdq
+          fi
+
+      # fork 专属的构建期注入集中在这里（opt/apply.sh → opt/apply_inject.py）：config_gki.sh（opt/gki.conf：KazeSU 所需的 KPROBES/KALLSYMS_ALL/EXT4_FS、fgetpriority；移除上游 NoMount 块/开关）、
+      # build_bootimg.sh（daily CMDLINE / 死模块裁剪 / ZSTD / 直刷裸包）。always() 步骤 git checkout -- scripts/ tools/ 还原。
+      - name: 构建期注入 opt/apply.sh
+        run: |
+          set -euo pipefail
+          DAILY_MODE=${{ inputs.daily_mode }} bash opt/apply.sh
+          echo "=== git diff --stat scripts/ tools/（留证）==="
+          git diff --stat -- scripts/ tools/
+
+      - name: Build GKI kernel
+        id: gki
+        if: steps.mode.outputs.mode == 'full' || steps.mode.outputs.mode == 'gki_only'
+        run: bash scripts/build_gki.sh
+
+      - name: ABI 指纹记录 / gki_only 失配护栏（MODVERSIONS=n）
+        if: steps.mode.outputs.mode == 'full' || steps.mode.outputs.mode == 'gki_only'
+        run: |
+          set -euo pipefail
+          COMMON_HEAD=$(git -C src/common rev-parse HEAD)
+          # 头文件指纹（HDR_SCHEME=3）：已跟踪文件的改动 + 未跟踪的新头文件（prep_common/补丁新建的，
+          # 如 include/trace/hooks/creds.h）——git diff 看不到后者，MODVERSIONS=n 时它们同样影响模块 ABI。
+          # 排除纯链接脚本头 include/asm-generic/vmlinux.lds.h（TEXT_HOT 对齐等不影响任何 .ko 的 ABI）
+          HDR_HASH=$( {
+            git -C src/common diff -- include/ arch/arm64/include/ ':(exclude)include/asm-generic/vmlinux.lds.h'
+            ( cd src/common && git ls-files --others --exclude-standard -z -- include/ arch/arm64/include/ \
+                ':(exclude)include/asm-generic/vmlinux.lds.h' \
+                | sort -z | xargs -0 -r sha256sum -- )
+          } | sha256sum | awk '{print $1}')
+          # FGETPRIORITY 是纯内置驱动，无结构体/模块 ABI 影响；ANDROID_BINDER_IPC / ANDROID_BINDERFS /
+          # ANDROID_BINDER_IPC_RUST 同属纯内置 Binder 切换（关闭 C Binder 时 BINDERFS 子项同步关闭，
+          # 已验证 include/ 与 619 个模块零 ABI 依赖），放行以免已有 full-abi.autoconf 误拦 gki_only
+          CFG_WHITELIST='^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|FGETPRIORITY|ANDROID_BINDER_IPC|ANDROID_BINDERFS|ANDROID_BINDER_IPC_RUST|RUST_INLINE_HELPERS|RUST_OVERFLOW_CHECKS|RUSTC_|BLK_DEV_RUST_ZRAM|BUILD_SALT)'
+          grep -vE "$CFG_WHITELIST" out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
+          CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
+          printf 'COMMON_HEAD=%s\nHDR_SCHEME=3\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending
+          if [ "${{ steps.mode.outputs.mode }}" = "full" ]; then
+            echo "ABI 指纹已暂存（full 全绿后将在 Collect 落盘）: head=${COMMON_HEAD:0:12} hdr=${HDR_HASH:0:12} cfg=${CFG_HASH:0:12}"
+            exit 0
+          fi
+          if grep -q '^CONFIG_MODVERSIONS=y' out/gki/.config; then
+            echo "MODVERSIONS=y：CRC 由内核自行校验，跳过静态 ABI 护栏"
+            exit 0
+          fi
+          if [ ! -f out/full-abi.stamp ]; then
+            # 没有指纹就无从证明 out/ 里的模块与这次的内核同源（例如 src/common 换版本后 full 没跑完）：不放行
+            echo "::error::MODVERSIONS=n 且缺少 out/full-abi.stamp（上一次 full 没有全绿），无法确认 out/ 里的模块与本次内核一致，请改跑 mode=full"
+            exit 1
+          fi
+          OLD_HEAD=$(sed -n 's/^COMMON_HEAD=//p' out/full-abi.stamp)
+          OLD_HDR=$(sed -n 's/^HDR_HASH=//p' out/full-abi.stamp)
+          OLD_CFG=$(sed -n 's/^CFG_HASH=//p' out/full-abi.stamp)
+          if [ -f out/full-abi.autoconf ]; then
+            OLD_CFG=$(grep -vE "$CFG_WHITELIST" out/full-abi.autoconf | sort | sha256sum | awk '{print $1}')
+          fi
+          bad=
+          if [ "$COMMON_HEAD" != "$OLD_HEAD" ]; then
+            echo "::error::MODVERSIONS=n 且 src/common HEAD 变化 ($OLD_HEAD -> $COMMON_HEAD)，严禁 gki_only 复用旧模块，请改跑 mode=full"
+            bad=1
+          fi
+          if [ "$(sed -n 's/^HDR_SCHEME=//p' out/full-abi.stamp)" != 3 ]; then
+            echo "::warning::out/full-abi.stamp 的头文件指纹是旧算法（HDR_SCHEME=2，未排除 vmlinux.lds.h），本次跳过头文件比对；下次 full 全绿后自动更新"
+          elif [ "$HDR_HASH" != "$OLD_HDR" ]; then
+            echo "::error::MODVERSIONS=n 且 include/ 或 arch/arm64/include/ 相对上次 full 构建已变化 ($OLD_HDR -> $HDR_HASH)，请改跑 mode=full"
+            bad=1
+          fi
+          if [ "$CFG_HASH" != "$OLD_CFG" ]; then
+            echo "::error::MODVERSIONS=n 且 autoconf.h 相对上次 full 构建已变化 ($OLD_CFG -> $CFG_HASH)，请改跑 mode=full"
+            [ -f out/full-abi.autoconf ] && diff -u out/full-abi.autoconf out/cur-abi.autoconf | head -n 40 || true
+            bad=1
+          fi
+          [ -z "$bad" ] || exit 1
+          echo "gki_only ABI 护栏通过（与上次 full 一致）: head=${COMMON_HEAD:0:12} hdr=${HDR_HASH:0:12} cfg=${CFG_HASH:0:12}"
+
+      - name: Build SoC modules (sun)
+        id: soc
+        if: steps.mode.outputs.mode == 'full'
+        continue-on-error: true
+        run: bash scripts/build_soc.sh
+
+      - name: Build techpack modules (sun)
+        id: tp
+        if: steps.mode.outputs.mode == 'full'
+        continue-on-error: true
+        run: bash scripts/build_tp.sh
+
+      - name: Build OnePlus boot modules
+        id: oplus
+        if: steps.mode.outputs.mode == 'full'
+        continue-on-error: true
+        run: bash scripts/build_oplus.sh
+
+      - name: Build OnePlus extra modules (touch)
+        id: extra
+        if: steps.mode.outputs.mode == 'full'
+        continue-on-error: true
+        run: bash scripts/build_extra.sh
+
+      - name: Build every other OnePlus driver and WALT
+        id: vendor
+        if: steps.mode.outputs.mode == 'full'
+        continue-on-error: true
+        run: bash scripts/build_vendor.sh
+
+      # pass 1 里 op13 版编译失败、被 pass 2 静默换成 op15 版的模块：未核对的回退在 Result 里判失败
+      - name: op13 → op15 回退检查
+        id: fallback
+        if: steps.mode.outputs.mode == 'full'
+        continue-on-error: true
+        run: bash scripts/check_op15_fallback.sh out/vendor-log/summary.txt
+
+      - name: Display driver (the OnePlus 13's, with OnePlus' extension)
+        id: display
+        if: steps.mode.outputs.mode == 'full'
+        continue-on-error: true
+        run: bash scripts/build_display.sh
+
+      # 两种模式都执行：Boot image（boot-full.img：zstd 驱动层，header 带 cmdline；AVB 直刷包以它为输入）
+      - name: Boot image
+        id: bootimg
+        run: |
+          set -euo pipefail
+          bash scripts/build_bootimg.sh
+          ls -l out/boot/boot-full.img
+
+      # KazeSU LKM：kernelsu.ko（KPM + stealth + KPROBES_HIDE），在本内核的树与 .config 上编译
+      # （opt/build_kazesu_lkm.sh）；不构建 SUSFS guard LKM。产物供 KazeSU 管理器 "Use local LKM file" 与 ksud insmod 使用
+      - name: Build KazeSU LKM (KPM + stealth + KPROBES_HIDE)
+        id: kazesu
+        if: steps.mode.outputs.mode == 'full' || steps.mode.outputs.mode == 'gki_only'
+        continue-on-error: true
+        run: bash opt/build_kazesu_lkm.sh
+
+      # QEMU 12 秒虚拟开机预检：只校对极早期崩溃与 initramfs 挂根，不依赖真机
+      - name: QEMU 虚拟开机预检
+        id: qemu
+        run: |
+          set -euo pipefail
+          LOG=out/boot/qemu-smoke.log
+          : > "$LOG"
+          if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+            echo "::warning::QEMU 预检跳过：当前 runner 没有 qemu-system-aarch64"
+            echo "QEMU skipped: qemu-system-aarch64 not installed" > "$LOG"
+            exit 0
+          fi
+          if [ ! -f out/gki/arch/arm64/boot/Image ]; then
+            echo "::warning::QEMU 预检跳过：缺少 out/gki/arch/arm64/boot/Image"
+            echo "QEMU skipped: Image missing" > "$LOG"
+            exit 0
+          fi
+          echo "QEMU: 运行 12 秒虚拟开机（-nographic -no-reboot）"
+          timeout 12 qemu-system-aarch64 -M virt,virtualization=on -cpu max -m 2048 -smp 2 -nographic -no-reboot \
+            -kernel out/gki/arch/arm64/boot/Image \
+            -append "earlycon=pl011,0x09000000 console=ttyAMA0 loglevel=6 ramoops.mem_size=0 rdinit=/nonexistent" \
+            < /dev/null > "$LOG" 2>&1 || true
+          fail=
+          if grep -qE "Internal error: Oops|kernel BUG at|Unable to handle kernel|alloc_slab_page|Initramfs unpacking failed" "$LOG"; then
+            echo "::error::QEMU 预检命中极早期崩溃关键字"
+            fail=1
+          fi
+          if grep -qE "BPF: Invalid|sched_ext: Failed to register kfunc" "$LOG"; then
+            echo "::error::QEMU 预检命中 vmlinux BTF/BPF 校验失败（会导致 Android bpfloader 重启）"
+            grep -nE "BPF:|sched_ext:" "$LOG" | head -n 15 || true
+            fail=1
+          fi
+          if ! grep -q "Unable to mount root fs" "$LOG"; then
+            echo "::error::QEMU 预检未命中 \"Unable to mount root fs\"（内核未走到挂根阶段）"
+            fail=1
+          fi
+          if grep -q "Key type nomount registered" "$LOG"; then
+            echo "::error::QEMU 预检：NoMount 不应启用，但日志出现 \"Key type nomount registered\""
+            fail=1
+          fi
+          if grep -qE '^\-e ANDROID_BINDER_IPC_RUST$' opt/gki.conf && ! grep -q "Loaded Rust Binder." "$LOG"; then
+            echo "::error::QEMU 预检：-e ANDROID_BINDER_IPC_RUST 已启用但日志没有 \"Loaded Rust Binder.\""
+            fail=1
+          fi
+          if [ -n "$fail" ]; then
+            echo "---- qemu-smoke.log 末 40 行 ----"
+            tail -n 40 "$LOG" || true
+            exit 1
+          fi
+          echo "QEMU 预检通过：无早期崩溃与 BTF/BPF 报错，已走到挂根，NoMount 未启用"
+
+      - name: AVB 96 MiB 直刷封装 (opt/pack_avb.sh)
+        id: avb
+        run: bash opt/pack_avb.sh
+
+      - name: AnyKernel3 卡刷封装 (opt/pack_ak3.sh)
+        id: ak3
+        run: bash opt/pack_ak3.sh
+
+      - name: 还原上游 scripts/ tools/（保持与 upstream/dev 零差异）
+        if: always()
+        run: |
+          git checkout -- scripts/ tools/
+          git diff --stat -- scripts/ tools/
+          [ -d src/KazeSU/.git ] && git -C src/KazeSU checkout -q -- kernel/runtime/ksud_integration.c kernel/Kbuild kernel/extension/extension.c kernel/core/init.c 2>/dev/null || true
+
+      - name: Collect
+        id: collect
+        if: always()
+        run: |
+          # artifact 名取实际构建出的 kernel.release（随 src/common 版本与 kernel_suffix 变化）
+          REL=$(cat out/gki/include/config/kernel.release 2>/dev/null || true)
+          printf '%s' "$REL" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$' || REL="6.18-unknown-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
+          echo "rel=$REL" >> "$GITHUB_OUTPUT"
+          ccache -s || true
+          # dist/ 每次从空开始：否则复制失败（|| true）时上一次的镜像会留在 artifact 里
+          rm -rf dist
+          mkdir -p dist/gki dist/logs
+          cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
+            out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
+          [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
+          # out/ 在编译机上跨 run 保留：镜像只在本次对应步骤成功时才收集，免得把上一次的当成这一次的
+          if [ "${{ steps.bootimg.outcome }}" = success ]; then
+            cp -f out/boot/boot-full.img dist/ 2>/dev/null || true
+          else
+            echo "::warning::本次 Boot image 未成功（${{ steps.bootimg.outcome }}），不收集 out/boot 里的旧镜像"
+          fi
+          # KazeSU LKM：只在本次对应步骤成功时收集，免得收上次的旧 ko（repack_only 不重编 LKM，不收集）
+          if [ "${{ steps.kazesu.outcome }}" = success ]; then
+            cp -f out/kazesu-lkm/android17-6.18_kernelsu.ko dist/ 2>/dev/null || true
+          fi
+          if [ "${{ steps.kazesu.outcome }}" != "skipped" ]; then
+            cp -f out/kazesu-lkm/*.log dist/logs/ 2>/dev/null || true
+          fi
+          # HMBird 管理器（ColorOS 在 6.18 上启动、一加 13 的 ROM 缺插件而崩溃循环）由 KazeSU 的 init.rc 片段关掉
+          # （opt/ksu_rc.py，opt/build_kazesu_lkm.sh 在编译 kernelsu.ko 前施加）
+          if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.avb.outcome }}" = success ]; then
+            cp -f out/boot/boot-full-flash-avb.img dist/ 2>/dev/null || true
+          fi
+          if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.ak3.outcome }}" = success ]; then
+            cp -f out/boot/op13-6.18-ak3.zip dist/ 2>/dev/null || true
+          fi
+          cp -f out/boot/*.txt out/boot/*.log out/boot/*.info out/boot/*.sha256 dist/logs/ 2>/dev/null || true
+          cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
+          cp out/*.log out/*.txt src/pins.lock dist/logs/ 2>/dev/null || true
+          # vendor 未构建模块的摘要与失败日志末尾（排查 not built 用）
+          if [ -f out/vendor-log/summary.txt ]; then
+            cp -f out/vendor-log/summary.txt out/vendor-log/failed.txt out/vendor-log/retry.txt dist/logs/ 2>/dev/null || true
+            if [ -s out/vendor-log/failed.txt ]; then
+              while read -r m; do
+                [ -n "$m" ] || continue
+                for l in out/vendor-log/op13-"${m%.ko}".log out/vendor-log/op15-"${m%.ko}".log; do
+                  [ -f "$l" ] && tail -n 400 "$l" > "dist/logs/$(basename "$l").tail"
+                done
+              done < out/vendor-log/failed.txt
+            fi
+          fi
+          echo "=== dist ==="
+          du -sh dist/* 2>/dev/null || true
+
+          OUTLATEST_OK=1
+          [ "${{ steps.bootimg.outcome }}" = success ] || OUTLATEST_OK=
+          [ "${{ steps.qemu.outcome }}" = success ] || OUTLATEST_OK=
+          [ "${{ steps.avb.outcome }}" = success ] || OUTLATEST_OK=
+          [ "${{ steps.ak3.outcome }}" = success ] || OUTLATEST_OK=
+          if [ "${{ steps.mode.outputs.mode }}" != "repack_only" ]; then
+            [ "${{ steps.kazesu.outcome }}" = success ] || OUTLATEST_OK=
+          fi
+          if [ "${{ steps.mode.outputs.mode }}" = "full" ]; then
+            for o in "${{ steps.gki.outcome }}" "${{ steps.soc.outcome }}" "${{ steps.tp.outcome }}" "${{ steps.oplus.outcome }}" "${{ steps.extra.outcome }}" "${{ steps.vendor.outcome }}" "${{ steps.fallback.outcome }}" "${{ steps.display.outcome }}"; do
+              [ "$o" = success ] || OUTLATEST_OK=
+            done
+          elif [ "${{ steps.mode.outputs.mode }}" = "gki_only" ]; then
+            [ "${{ steps.gki.outcome }}" = success ] || OUTLATEST_OK=
+          fi
+          if [ -z "$OUTLATEST_OK" ]; then
+            echo "本次 run 未全绿：跳过 out-latest/ 覆盖，避免污染基线"
+          else
+            mkdir -p "$K618_CACHE/out-latest"
+            cp -f out/boot/boot-full.img "$K618_CACHE/out-latest/" 2>/dev/null || true
+            cp -f out/boot/boot-full-flash-avb.img "$K618_CACHE/out-latest/" 2>/dev/null || true
+            cp -f out/boot/op13-6.18-ak3.zip out/boot/op13-6.18-ak3.zip.sha256 "$K618_CACHE/out-latest/" 2>/dev/null || true
+            cp -f out/kazesu-lkm/android17-6.18_kernelsu.ko "$K618_CACHE/out-latest/" 2>/dev/null || true
+            cp -f out/gki/.config "$K618_CACHE/out-latest/gki.config" 2>/dev/null || true
+            if [ "${{ steps.mode.outputs.mode }}" = "full" ] && [ -f out/full-abi.stamp.pending ]; then
+              mv -f out/full-abi.stamp.pending out/full-abi.stamp
+              cp -f out/cur-abi.autoconf out/full-abi.autoconf 2>/dev/null || true
+              cp -f out/full-abi.stamp "$K618_CACHE/out-latest/full-abi.stamp" 2>/dev/null || true
+              echo "full-abi.stamp 已落盘（full 全绿）"
+            fi
+            echo "out-latest/ 已更新（全绿）"
+            # 每个全绿 run 的直刷镜像与 AK3 卡刷包另存一份（artifact 默认不带镜像，旧版本从这里取），只留最近 10 个
+            RUNDIR=$K618_CACHE/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}
+            mkdir -p "$RUNDIR"
+            cp -f out/boot/boot-full-flash-avb.img out/boot/op13-6.18-ak3.zip "$RUNDIR/" && cp -f out/gki/.config "$RUNDIR/gki.config" 2>/dev/null || true
+            (cd "$RUNDIR" && sha256sum boot-full-flash-avb.img > boot-full-flash-avb.img.sha256 && sha256sum op13-6.18-ak3.zip > op13-6.18-ak3.zip.sha256) || true
+            cp -f out/kazesu-lkm/android17-6.18_kernelsu.ko "$RUNDIR/" 2>/dev/null || true
+            if ls "$RUNDIR"/*.ko > /dev/null 2>&1; then
+              (cd "$RUNDIR" && sha256sum *.ko > kazesu-lkm.sha256) || true
+            fi
+            cp -f src/pins.lock "$RUNDIR/" 2>/dev/null || true
+            ls -1dt "$K618_CACHE"/out-runs/*/ | tail -n +11 | xargs -r rm -rf --
+            echo "out-runs/ 已存档：$RUNDIR"
+          fi
+          {
+            echo '### 本地产物'
+            ls -l "$K618_CACHE/out-latest/" || true
+            echo '### 内核版本核对'
+            cat out/gki/include/config/kernel.release 2>/dev/null || true
+            echo "src/common HEAD: $(git -C src/common rev-parse --short HEAD 2>/dev/null || echo unknown)"
+            echo "mode: ${{ steps.mode.outputs.mode }}（输入 ${{ inputs.mode }}）  daily_mode: ${{ inputs.daily_mode }}"
+            echo "memcomp: ${{ inputs.memcomp && 'on（代替 zram，opt/memcomp）' || 'off' }}"
+            echo "kernel_suffix: ${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
+            echo '### KazeSU LKM'
+            echo "安装：KazeSU 管理器选 Use local LKM file 指定 android17-6.18_kernelsu.ko（本地 LKM 无需选 KMI）"
+            for f in out/kazesu-lkm/android17-6.18_kernelsu.ko; do
+              [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
+            done
+            echo '### 体积与 SHA256'
+            for f in out/boot/boot-full.img out/boot/boot-full-flash-avb.img out/boot/op13-6.18-ak3.zip; do
+              [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
+            done
+            sha256sum out/boot/boot-full-flash-avb.img out/boot/op13-6.18-ak3.zip 2>/dev/null || true
+            sha256sum out/kazesu-lkm/android17-6.18_kernelsu.ko 2>/dev/null || true
+            if [ -f "$K618_CACHE/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/boot-full-flash-avb.img" ]; then
+              echo '### 取镜像'
+              echo '```'
+              echo "$K618_CACHE/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/boot-full-flash-avb.img"
+              echo '```'
+              echo "（runner 工作区：$K618_CACHE/out-runs/；未勾选 upload_image 时镜像只在这里）"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # artifact 默认只放日志、配置与 LKM：直刷镜像是 96 MiB；需要镜像进 GitHub artifact 就勾 upload_image。
+      # 镜像始终留在 runner 的 $K618_CACHE/out-latest/ 与 out-runs/<run>-<sha>/（见 run 摘要）。
+      # （upload_image 关时第一行换成一个本来就在列表里的小文件，列表里不留空行）
+      - name: Upload artifact
+        id: upload
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: android17-${{ steps.collect.outputs.rel }}
+          path: |
+            ${{ inputs.upload_image && 'dist/boot-full-flash-avb.img' || 'dist/gki/kernel.release' }}
+            ${{ inputs.upload_image && 'dist/op13-6.18-ak3.zip' || 'dist/gki/kernel.release' }}
+            dist/android17-6.18_*.ko
+            dist/logs/
+            dist/gki/.config
+            dist/gki/kernel.release
+          retention-days: 14
+          if-no-files-found: warn
+
+      # 自托管 runner 到 GitHub 的上传偶尔卡住（"Upload progress stalled"）：再传一次，覆盖半截的同名 artifact
+      - name: Upload artifact (retry)
+        id: upload_retry
+        if: always() && steps.upload.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: android17-${{ steps.collect.outputs.rel }}
+          overwrite: true
+          path: |
+            ${{ inputs.upload_image && 'dist/boot-full-flash-avb.img' || 'dist/gki/kernel.release' }}
+            ${{ inputs.upload_image && 'dist/op13-6.18-ak3.zip' || 'dist/gki/kernel.release' }}
+            dist/android17-6.18_*.ko
+            dist/logs/
+            dist/gki/.config
+            dist/gki/kernel.release
+          retention-days: 14
+          if-no-files-found: warn
+
+      # 严格门禁：full 模式要求 gki..display 全部 success；两种模式都要求 96 MiB AVB 产物精确存在
+      - name: Result
+        if: always()
+        run: |
+          set +e
+          fail=
+          require_all=("GKI kernel=${{ steps.gki.outcome }}" "SoC modules=${{ steps.soc.outcome }}" "techpack modules=${{ steps.tp.outcome }}" "OnePlus boot modules=${{ steps.oplus.outcome }}" "OnePlus extra modules=${{ steps.extra.outcome }}" "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" "op13 → op15 fallback check=${{ steps.fallback.outcome }}" "display driver=${{ steps.display.outcome }}")
+          require_gki=("GKI kernel=${{ steps.gki.outcome }}")
+          case "${{ steps.mode.outputs.mode }}" in
+            full)
+              for s in "${require_all[@]}"; do [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }; done ;;
+            gki_only)
+              for s in "${require_gki[@]}"; do [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }; done
+              echo "gki_only：放行被跳过的 soc..display 步骤" ;;
+            repack_only)
+              echo "repack_only：放行 gki..display 步骤" ;;
+            *)
+              echo "::error::未知 mode: ${{ steps.mode.outputs.mode }}"; fail=1 ;;
+          esac
+          # 3 种模式统一强制：bootimg / qemu / avb / ak3 必须 success，且 96 MiB AVB 与 AK3 产物均就绪
+          for s in "boot image=${{ steps.bootimg.outcome }}" "QEMU smoke=${{ steps.qemu.outcome }}" "AVB pack=${{ steps.avb.outcome }}" "AK3 pack=${{ steps.ak3.outcome }}"; do
+            [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
+          done
+          SZ=$(stat -c %s out/boot/boot-full-flash-avb.img 2>/dev/null || echo 0)
+          if [ "$SZ" != "100663296" ]; then
+            echo "::error::boot-full-flash-avb.img 大小 $SZ != 100663296"
+            fail=1
+          fi
+          AK3_SZ=$(stat -c %s out/boot/op13-6.18-ak3.zip 2>/dev/null || echo 0)
+          if [ "$AK3_SZ" -le 1048576 ]; then
+            echo "::error::op13-6.18-ak3.zip 异常或缺失 (size=$AK3_SZ)"
+            fail=1
+          fi
+          if [ "${{ steps.mode.outputs.mode }}" = "full" ] || [ "${{ steps.mode.outputs.mode }}" = "gki_only" ]; then
+            [ "${{ steps.kazesu.outcome }}" = success ] || { echo "::error::KazeSU LKM build: ${{ steps.kazesu.outcome }}"; fail=1; }
+            for k in android17-6.18_kernelsu.ko; do
+              [ -s "out/kazesu-lkm/$k" ] || { echo "::error::KazeSU 模块缺失或为空: out/kazesu-lkm/$k"; fail=1; }
+            done
+          fi
+          grep -qE 'VBMeta size:[[:space:]]+[1-9][0-9]* bytes' out/boot/boot-full-flash-avb.info 2>/dev/null \
+            || { echo "::error::AVB info 缺少合法的 VBMeta size"; fail=1; }
+          if [ "${{ steps.upload.outcome }}" = failure ] && [ "${{ steps.upload_retry.outcome }}" != success ]; then
+            echo "::warning::artifact 两次上传都失败（构建本身不受影响）：镜像在 runner 的 $K618_CACHE/out-latest/"
+          fi
+          if [ -z "$fail" ]; then
+            if [ "${{ steps.mode.outputs.mode }}" = "repack_only" ]; then
+              echo "every step built; 96 MiB AVB 直刷镜像与 AK3 卡刷包均就绪（repack_only 不重编 KazeSU LKM）"
+            else
+              echo "every step built; 96 MiB AVB 直刷镜像、AK3 卡刷包与 KazeSU LKM 均就绪"
+            fi
+          fi
+          [ -z "$fail" ]
