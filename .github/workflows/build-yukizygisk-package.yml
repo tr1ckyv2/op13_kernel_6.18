@@ -1,4 +1,4 @@
-name: Build YukiZygisk package with custom LKM
+name: Build YukiZygisk release package with custom LKM
 
 # YukiZygisk'un resmî paketi Viola imzası doğruladığı için özel LKM doğrudan
 # resmî ZIP'e konulamaz. Bu iş akışı:
@@ -19,7 +19,7 @@ concurrency:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   VIOLA_NDK_VERSION: "30.0.16248370"
-  YUKI_REF: "bc3c142a93e4c9df0db75726c1ffe955e6d888c6"
+  YUKI_REF: "f0e6b1fbf6c26010e35fc16bba12e1465c16818a"
 
 jobs:
   prepare-dev:
